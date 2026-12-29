@@ -295,110 +295,6 @@ jobs:
           	t.Logf("mysql_errno=%d elapsed=%s commit_calls=%d successful_rollbacks=%d row2_after_rollback=%d possible_commit=%t last_attempt=%T wrapper=%T", myErr.Number, elapsed, adapter.commitCalls, adapter.rollbackCalls, n, persistence.OperationPossiblySucceeded(err), persistence.LastAttemptError(err), err)
           }
           DOT_LOCK_TEST
-          cat > service/history/shard/precommit_recovery_impact_lab_test.go <<'DOT_SHARD_TEST'
-          package shard
-
-          import (
-          	"context"
-          	"testing"
-          	"time"
-
-          	"github.com/stretchr/testify/require"
-          	"go.temporal.io/api/serviceerror"
-          	"go.temporal.io/server/common/backoff"
-          	"go.temporal.io/server/common/persistence"
-          	"go.temporal.io/server/common/persistence/client"
-          	"go.uber.org/mock/gomock"
-          )
-
-          // Compares the real shard state transition with the patched retry wrapper
-          // against the definite-failure control. This is not an actual proposed SQL
-          // classification fix, nor a live database throughput benchmark.
-          func TestPreCommitRecoveryImpactLab(t *testing.T) {
-          	for _, tc := range []struct {
-          		name      string
-          		uncertain bool
-          	}{
-          		{"classified_uncertain", true},
-          		{"definitive_failure_control", false},
-          	} {
-          		t.Run(tc.name, func(t *testing.T) {
-          			s := &contextSuite{}
-          			s.SetT(t)
-          			s.SetupTest()
-          			shard := s.mockShard
-          			shard.stateLock.Lock()
-          			shard.state = contextStateAcquired
-          			shard.stateLock.Unlock()
-
-          			manager := persistence.NewMockExecutionManager(gomock.NewController(t))
-          			// Simulate a rejected retry after a precommit SQL failure.
-          			// The preceding lab demonstrates the SQL layer classifies it Unavailable.
-          			if tc.uncertain {
-          				gomock.InOrder(manager.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).Return(nil, serviceerror.NewUnavailable("precommit failure; no commit")),
-          					manager.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).Return(nil, persistence.ErrPersistenceSystemLimitExceeded))
-          			} else {
-          				manager.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).Return(nil, persistence.ErrPersistenceSystemLimitExceeded)
-          			}
-          			retry := persistence.NewExecutionPersistenceRetryableClient(manager, backoff.NewConstantDelayRetryPolicy(time.Millisecond).WithMaximumAttempts(2), client.IsPersistenceTransientError)
-          			_, err := retry.UpdateWorkflowExecution(context.Background(), &persistence.UpdateWorkflowExecutionRequest{})
-          			require.Equal(t, persistence.ErrPersistenceSystemLimitExceeded, persistence.LastAttemptError(err))
-
-          			entered, release := make(chan struct{}), make(chan struct{})
-          			if tc.uncertain {
-          				s.mockHistoryEngine.EXPECT().NotifyNewTasks(gomock.Any()).AnyTimes()
-          				s.mockShardManager.EXPECT().UpdateShard(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, _ *persistence.UpdateShardRequest) error {
-          					close(entered)
-          					<-release
-          					return nil
-          				}).Times(1)
-          			}
-          			released := false
-          			defer func() {
-          				if !released {
-          					close(release)
-          				}
-          			}()
-          			shard.rLock()
-          			rid := shard.getRangeIDLocked()
-          			shard.rUnlock()
-          			_ = shard.handleWriteError(rid, err)
-          			if tc.uncertain {
-          				select {
-          				case <-entered:
-          				case <-time.After(3 * time.Second):
-          					t.Fatal("expected shard reacquisition")
-          				}
-          			}
-          			rejected := 0
-          			for i := 0; i < 100; i++ {
-          				stateErr := shard.errorByState()
-          				if stateErr != nil {
-          					require.ErrorIs(t, stateErr, ErrShardStatusUnknown)
-          					rejected++
-          				}
-          			}
-          			if tc.uncertain {
-          				require.Equal(t, 100, rejected)
-          			} else {
-          				require.Zero(t, rejected)
-          			}
-          			close(release)
-          			released = true
-          			require.Eventually(t, func() bool { return shard.errorByState() == nil }, 3*time.Second, time.Millisecond)
-          			shard.rLock()
-          			finalRange := shard.getRangeIDLocked()
-          			shard.rUnlock()
-          			if tc.uncertain {
-          				require.Equal(t, rid+1, finalRange)
-          			} else {
-          				require.Equal(t, rid, finalRange)
-          			}
-          			t.Logf("same_shard_admission_checks=100 status_unknown=%d range_before=%d range_after=%d final_error=%T", rejected, rid, finalRange, persistence.LastAttemptError(err))
-          		})
-          	}
-          }
-          DOT_SHARD_TEST
           cat > /tmp/temporal-retry-fix.patch <<'DOT_PATCH'
           diff --git a/common/persistence/error_type.go b/common/persistence/error_type.go
           --- a/common/persistence/error_type.go
@@ -527,6 +423,110 @@ jobs:
           go test -p 4 -count=1 -timeout 10m -v -run '^TestMySQLLostCommitUncertaintyLab$' ./service/history/shard
           git apply --check /tmp/temporal-retry-fix.patch
           git apply /tmp/temporal-retry-fix.patch
+          cat > service/history/shard/precommit_recovery_impact_lab_test.go <<'DOT_SHARD_TEST'
+          package shard
+
+          import (
+          	"context"
+          	"testing"
+          	"time"
+
+          	"github.com/stretchr/testify/require"
+          	"go.temporal.io/api/serviceerror"
+          	"go.temporal.io/server/common/backoff"
+          	"go.temporal.io/server/common/persistence"
+          	"go.temporal.io/server/common/persistence/client"
+          	"go.uber.org/mock/gomock"
+          )
+
+          // Compares the real shard state transition with the patched retry wrapper
+          // against the definite-failure control. This is not an actual proposed SQL
+          // classification fix, nor a live database throughput benchmark.
+          func TestPreCommitRecoveryImpactLab(t *testing.T) {
+          	for _, tc := range []struct {
+          		name      string
+          		uncertain bool
+          	}{
+          		{"classified_uncertain", true},
+          		{"definitive_failure_control", false},
+          	} {
+          		t.Run(tc.name, func(t *testing.T) {
+          			s := &contextSuite{}
+          			s.SetT(t)
+          			s.SetupTest()
+          			shard := s.mockShard
+          			shard.stateLock.Lock()
+          			shard.state = contextStateAcquired
+          			shard.stateLock.Unlock()
+
+          			manager := persistence.NewMockExecutionManager(gomock.NewController(t))
+          			// Simulate a rejected retry after a precommit SQL failure.
+          			// The preceding lab demonstrates the SQL layer classifies it Unavailable.
+          			if tc.uncertain {
+          				gomock.InOrder(manager.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).Return(nil, serviceerror.NewUnavailable("precommit failure; no commit")),
+          					manager.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).Return(nil, persistence.ErrPersistenceSystemLimitExceeded))
+          			} else {
+          				manager.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).Return(nil, persistence.ErrPersistenceSystemLimitExceeded)
+          			}
+          			retry := persistence.NewExecutionPersistenceRetryableClient(manager, backoff.NewConstantDelayRetryPolicy(time.Millisecond).WithMaximumAttempts(2), client.IsPersistenceTransientError)
+          			_, err := retry.UpdateWorkflowExecution(context.Background(), &persistence.UpdateWorkflowExecutionRequest{})
+          			require.Equal(t, persistence.ErrPersistenceSystemLimitExceeded, persistence.LastAttemptError(err))
+
+          			entered, release := make(chan struct{}), make(chan struct{})
+          			if tc.uncertain {
+          				s.mockHistoryEngine.EXPECT().NotifyNewTasks(gomock.Any()).AnyTimes()
+          				s.mockShardManager.EXPECT().UpdateShard(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, _ *persistence.UpdateShardRequest) error {
+          					close(entered)
+          					<-release
+          					return nil
+          				}).Times(1)
+          			}
+          			released := false
+          			defer func() {
+          				if !released {
+          					close(release)
+          				}
+          			}()
+          			shard.rLock()
+          			rid := shard.getRangeIDLocked()
+          			shard.rUnlock()
+          			_ = shard.handleWriteError(rid, err)
+          			if tc.uncertain {
+          				select {
+          				case <-entered:
+          				case <-time.After(3 * time.Second):
+          					t.Fatal("expected shard reacquisition")
+          				}
+          			}
+          			rejected := 0
+          			for i := 0; i < 100; i++ {
+          				stateErr := shard.errorByState()
+          				if stateErr != nil {
+          					require.ErrorIs(t, stateErr, ErrShardStatusUnknown)
+          					rejected++
+          				}
+          			}
+          			if tc.uncertain {
+          				require.Equal(t, 100, rejected)
+          			} else {
+          				require.Zero(t, rejected)
+          			}
+          			close(release)
+          			released = true
+          			require.Eventually(t, func() bool { return shard.errorByState() == nil }, 3*time.Second, time.Millisecond)
+          			shard.rLock()
+          			finalRange := shard.getRangeIDLocked()
+          			shard.rUnlock()
+          			if tc.uncertain {
+          				require.Equal(t, rid+1, finalRange)
+          			} else {
+          				require.Equal(t, rid, finalRange)
+          			}
+          			t.Logf("same_shard_admission_checks=100 status_unknown=%d range_before=%d range_after=%d final_error=%T", rejected, rid, finalRange, persistence.LastAttemptError(err))
+          		})
+          	}
+          }
+          DOT_SHARD_TEST
           echo '=== v1.31.0 with the two-file #14067 core backport, live MySQL ==='
           TEMPORAL_LAB_EXPECT_PATCHED=1 go test -p 4 -count=1 -timeout 10m -v -run '^TestMySQLLostCommitUncertaintyLab$' ./service/history/shard
           echo '=== actual InnoDB row-lock timeout and rollback ==='
@@ -585,4 +585,4 @@ jobs:
           fi
           git diff --stat
           export TEMPORAL_VERSION_CHECK_DISABLED=1
-          go test -p 4 -count=1 -timeout 15m -v ./tests -run 'Test(ContinueAsNew|Workflow)TestSuite/TestFirstWorkflowTaskAfter(InDoubtContinueAsNew|LostCreateReply)' -args -persistenceType=sql -persistenceDriver=mysql8
+          go test -tags disable_grpc_modules,test_dep -p 4 -count=1 -timeout 15m -v ./tests -run 'Test(ContinueAsNew|Workflow)TestSuite/TestFirstWorkflowTaskAfter(InDoubtContinueAsNew|LostCreateReply)' -args -persistenceType=sql -persistenceDriver=mysql8
