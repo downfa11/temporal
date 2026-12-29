@@ -1,0 +1,588 @@
+name: Isolated MySQL persistence regression lab
+on:
+  push:
+    branches:
+      - 'dot-lab/mysql-persistence-20261229'
+    paths:
+      - '.github/workflows/dot-mysql-persistence-lab.yml'
+permissions:
+  contents: read
+jobs:
+  sql-watermark:
+    name: MySQL actual transaction and lock-timeout lab
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      mysql:
+        image: mysql:8.4.13@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea
+        env:
+          MYSQL_ROOT_PASSWORD: lab-root-only
+          MYSQL_ROOT_HOST: '%'
+        ports:
+          - 13306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -plab-root-only"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
+    steps:
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.26.2'
+          cache: false
+      - name: Verify database version
+        run: docker exec "${{ job.services.mysql.id }}" mysql -uroot -plab-root-only -e 'SELECT VERSION();'
+      - name: Run version-pinned isolated experiments
+        shell: bash
+        run: |
+          set -euxo pipefail
+          git clone --depth=1 --branch v1.31.0 https://github.com/temporalio/temporal.git upstream
+          cd upstream
+          test "$(git rev-parse HEAD)" = 83881961df2bad7d78d93a2d50778dbc8bd1a2fc
+          cat > service/history/shard/mysql_lost_commit_lab_test.go <<'DOT_WATERMARK_TEST'
+          package shard
+
+          import (
+          	"context"
+          	"database/sql"
+          	"fmt"
+          	"os"
+          	"path/filepath"
+          	"testing"
+          	"time"
+
+          	"github.com/go-sql-driver/mysql"
+          	"github.com/stretchr/testify/require"
+          	"go.temporal.io/api/serviceerror"
+          	"go.temporal.io/server/common/backoff"
+          	"go.temporal.io/server/common/clock"
+          	"go.temporal.io/server/common/log"
+          	"go.temporal.io/server/common/persistence"
+          	"go.temporal.io/server/common/persistence/client"
+          	"go.temporal.io/server/service/history/tasks"
+          	"go.temporal.io/server/service/history/tests"
+          	"go.uber.org/mock/gomock"
+          	_ "modernc.org/sqlite"
+          )
+
+          // Lab-only: a real SQL transaction is held open and then commits. Fault injection
+          // occurs at the ExecutionManager boundary. The upstream v1.31.0 retry client
+          // and task-key manager are unmodified. It is NOT a full server/queue repro.
+          func TestMySQLLostCommitUncertaintyLab(t *testing.T) {
+          	for _, tc := range []struct {
+          		name        string
+          		retryErr    error
+          		wantPending bool
+          	}{
+          		{"control_retry_still_uncertain", serviceerror.NewUnavailable("injected: retry could not confirm commit"), true},
+          		{"retry_rejected_by_rate_limiter", persistence.ErrPersistenceSystemLimitExceeded, false},
+          	} {
+          		t.Run(tc.name, func(t *testing.T) {
+          			ctx := context.Background()
+          			driver, dsn, table := "sqlite", filepath.Join(t.TempDir(), "temporal_lab.sqlite"), "transfer_tasks_lab"
+          			schema := ""
+          			if os.Getenv("TEMPORAL_LAB_MYSQL") == "1" {
+          				cfg := mysql.NewConfig()
+          				cfg.User, cfg.Passwd, cfg.Net, cfg.Addr = "root", os.Getenv("TEMPORAL_LAB_MYSQL_PASSWORD"), "tcp", "127.0.0.1:13306"
+          				cfg.Timeout = 5 * time.Second
+          				cfg.ReadTimeout = 5 * time.Second
+          				cfg.WriteTimeout = 5 * time.Second
+          				schema = fmt.Sprintf("temporal_lab_%d", time.Now().UnixNano())
+          				driver, dsn, table = "mysql", cfg.FormatDSN(), schema+".transfer_tasks_lab"
+          			}
+          			direct, err := sql.Open(driver, dsn)
+          			require.NoError(t, err)
+          			defer direct.Close()
+          			require.NoError(t, direct.Ping())
+          			if driver == "mysql" {
+          				_, err = direct.Exec("CREATE DATABASE " + schema)
+          				require.NoError(t, err)
+          				defer direct.Exec("DROP DATABASE " + schema)
+          			}
+          			_, err = direct.Exec("CREATE TABLE " + table + " (task_id BIGINT PRIMARY KEY)")
+          			require.NoError(t, err)
+
+          			cfg := tests.NewDynamicConfig()
+          			cfg.RangeSizeBits = 3
+          			km := newTaskKeyManager(tasks.NewDefaultTaskCategoryRegistry(), clock.NewEventTimeSource(), cfg, log.NewTestLogger(), func() error { return nil })
+          			km.setRangeID(1)
+          			km.setTaskMinScheduledTime(time.Now().Add(-time.Second))
+          			task := tasks.NewFakeTask(tests.WorkflowKey, tasks.CategoryTransfer, time.Now())
+          			finish, err := km.setAndTrackTaskKeys(map[tasks.Category][]tasks.Task{tasks.CategoryTransfer: {task}})
+          			require.NoError(t, err)
+          			id := task.GetKey().TaskID
+          			before := km.getExclusiveReaderHighWatermark(tasks.CategoryTransfer).TaskID
+          			require.Equal(t, id, before)
+
+          			ctrl := gomock.NewController(t)
+          			manager := persistence.NewMockExecutionManager(ctrl)
+          			first := serviceerror.NewUnavailable("injected: commit outcome unknown")
+          			var tx *sql.Tx
+          			gomock.InOrder(
+          				manager.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, _ *persistence.UpdateWorkflowExecutionRequest) (*persistence.UpdateWorkflowExecutionResponse, error) {
+          					var err error
+          					tx, err = direct.Begin()
+          					require.NoError(t, err)
+          					_, err = tx.Exec("INSERT INTO "+table+"(task_id) VALUES (?)", id)
+          					require.NoError(t, err)
+          					return nil, first
+          				}),
+          				manager.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).Return(nil, tc.retryErr),
+          			)
+          			retry := persistence.NewExecutionPersistenceRetryableClient(manager, backoff.NewConstantDelayRetryPolicy(time.Millisecond).WithMaximumAttempts(2), client.IsPersistenceTransientError)
+          			_, got := retry.UpdateWorkflowExecution(ctx, &persistence.UpdateWorkflowExecutionRequest{})
+          			require.Error(t, got)
+          			require.Contains(t, got.Error(), tc.retryErr.Error())
+          			require.True(t, persistence.OperationPossiblySucceeded(first))
+          			finish(got)
+          			_, pending := km.tracker.minTaskKey(tasks.CategoryTransfer)
+          			after := km.getExclusiveReaderHighWatermark(tasks.CategoryTransfer).TaskID
+          			var visibleBeforeCommit int
+          			// A representative range read up to the actual reader high watermark.
+          			require.NoError(t, direct.QueryRow("SELECT COUNT(*) FROM "+table+" WHERE task_id < ?", after).Scan(&visibleBeforeCommit))
+          			require.Equal(t, 0, visibleBeforeCommit)
+          			require.NoError(t, tx.Commit())
+          			var persisted, belowWatermark int
+          			require.NoError(t, direct.QueryRow("SELECT COUNT(*) FROM "+table+" WHERE task_id=?", id).Scan(&persisted))
+          			require.NoError(t, direct.QueryRow("SELECT COUNT(*) FROM "+table+" WHERE task_id < ?", after).Scan(&belowWatermark))
+          			require.Equal(t, 1, persisted)
+          			wantPending := tc.wantPending || os.Getenv("TEMPORAL_LAB_EXPECT_PATCHED") == "1"
+          			require.Equal(t, wantPending, pending)
+          			if wantPending {
+          				require.Equal(t, id, after)
+          				require.Zero(t, belowWatermark)
+          			} else {
+          				require.Greater(t, after, id)
+          				require.Equal(t, 1, belowWatermark)
+          			}
+          			t.Logf("db=%s task=%d watermark_before=%d watermark_after_retry=%d pending=%v before_commit=%d committed_rows=%d late_rows_below_watermark=%d final_error=%T", driver, id, before, after, pending, visibleBeforeCommit, persisted, belowWatermark, got)
+          		})
+          	}
+          }
+          DOT_WATERMARK_TEST
+          cat > common/persistence/sql/mysql_real_precommit_lab_test.go <<'DOT_LOCK_TEST'
+          package sql
+
+          import (
+          	"context"
+          	dbsql "database/sql"
+          	"fmt"
+          	"os"
+          	"testing"
+          	"time"
+
+          	"github.com/go-sql-driver/mysql"
+          	"github.com/stretchr/testify/require"
+          	"go.temporal.io/api/serviceerror"
+          	"go.temporal.io/server/common/backoff"
+          	"go.temporal.io/server/common/log"
+          	"go.temporal.io/server/common/persistence"
+          	"go.temporal.io/server/common/persistence/sql/sqlplugin"
+          	"go.uber.org/mock/gomock"
+          )
+
+          type mysqlLabDB struct {
+          	sqlplugin.DB
+          	conn                       *dbsql.Conn
+          	commitCalls, rollbackCalls int
+          	rollbackErr                error
+          }
+
+          func (d *mysqlLabDB) BeginTx(ctx context.Context) (sqlplugin.Tx, error) {
+          	tx, err := d.conn.BeginTx(ctx, nil)
+          	if err != nil {
+          		return nil, err
+          	}
+          	return &mysqlLabTx{owner: d, tx: tx}, nil
+          }
+
+          type mysqlLabTx struct {
+          	sqlplugin.Tx
+          	owner *mysqlLabDB
+          	tx    *dbsql.Tx
+          }
+
+          func (t *mysqlLabTx) Commit() error {
+          	t.owner.commitCalls++
+          	return t.tx.Commit()
+          }
+
+          func (t *mysqlLabTx) Rollback() error {
+          	t.owner.rollbackCalls++
+          	t.owner.rollbackErr = t.tx.Rollback()
+          	return t.owner.rollbackErr
+          }
+
+          // Uses a live, isolated MySQL server and real InnoDB lock timeout and
+          // rollback. SqlStore and the patched retry classification are actual code.
+          // Only the subsequent rate-limit result and ExecutionManager boundary are
+          // scripted. This is not a complete Temporal workflow end-to-end test.
+          func TestRealMySQLPreCommitLockTimeoutLab(t *testing.T) {
+          	if os.Getenv("TEMPORAL_LAB_MYSQL") != "1" {
+          		t.Skip("requires disposable MySQL at 127.0.0.1:13306")
+          	}
+          	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+          	defer cancel()
+          	cfg := mysql.NewConfig()
+          	cfg.User, cfg.Passwd, cfg.Net, cfg.Addr = "root", os.Getenv("TEMPORAL_LAB_MYSQL_PASSWORD"), "tcp", "127.0.0.1:13306"
+          	cfg.Timeout, cfg.ReadTimeout, cfg.WriteTimeout = 5*time.Second, 10*time.Second, 10*time.Second
+          	db, err := dbsql.Open("mysql", cfg.FormatDSN())
+          	require.NoError(t, err)
+          	defer db.Close()
+          	require.NoError(t, db.PingContext(ctx))
+          	var version string
+          	require.NoError(t, db.QueryRowContext(ctx, "SELECT VERSION()").Scan(&version))
+          	t.Logf("mysql_version=%s", version)
+          	schema := fmt.Sprintf("temporal_precommit_lab_%d", time.Now().UnixNano())
+          	_, err = db.ExecContext(ctx, "CREATE DATABASE "+schema)
+          	require.NoError(t, err)
+          	defer db.Exec("DROP DATABASE " + schema)
+          	table := schema + ".rows_lab"
+          	_, err = db.ExecContext(ctx, "CREATE TABLE "+table+" (id INT PRIMARY KEY, n INT NOT NULL) ENGINE=InnoDB")
+          	require.NoError(t, err)
+          	_, err = db.ExecContext(ctx, "INSERT INTO "+table+" VALUES (1,0),(2,0)")
+          	require.NoError(t, err)
+          	blocker, err := db.BeginTx(ctx, nil)
+          	require.NoError(t, err)
+          	defer blocker.Rollback()
+          	_, err = blocker.ExecContext(ctx, "UPDATE "+table+" SET n=n+1 WHERE id=1")
+          	require.NoError(t, err)
+          	conn, err := db.Conn(ctx)
+          	require.NoError(t, err)
+          	defer conn.Close()
+          	_, err = conn.ExecContext(ctx, "SET SESSION innodb_lock_wait_timeout=1")
+          	require.NoError(t, err)
+          	adapter := &mysqlLabDB{conn: conn}
+          	store := NewSQLStore(adapter, log.NewNoopLogger(), nil)
+          	var rawErr error
+          	manager := persistence.NewMockExecutionManager(gomock.NewController(t))
+          	gomock.InOrder(
+          		manager.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).DoAndReturn(
+          			func(ctx context.Context, _ *persistence.UpdateWorkflowExecutionRequest) (*persistence.UpdateWorkflowExecutionResponse, error) {
+          				return nil, store.txExecute(ctx, "UpdateWorkflowExecution", func(tx sqlplugin.Tx) error {
+          					real := tx.(*mysqlLabTx).tx
+          					// Prove an earlier successful statement is also rolled back.
+          					_, err := real.ExecContext(ctx, "UPDATE "+table+" SET n=n+1 WHERE id=2")
+          					require.NoError(t, err)
+          					_, rawErr = real.ExecContext(ctx, "UPDATE "+table+" SET n=n+1 WHERE id=1")
+          					return rawErr
+          				})
+          			}),
+          		manager.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).Return(nil, persistence.ErrPersistenceSystemLimitExceeded),
+          	)
+          	isRetryable := func(err error) bool {
+          		switch err.(type) {
+          		case *serviceerror.Unavailable, *serviceerror.DataLoss:
+          			return true
+          		}
+          		return false
+          	}
+          	retry := persistence.NewExecutionPersistenceRetryableClient(manager, backoff.NewConstantDelayRetryPolicy(time.Millisecond).WithMaximumAttempts(2), isRetryable)
+          	start := time.Now()
+          	_, err = retry.UpdateWorkflowExecution(ctx, &persistence.UpdateWorkflowExecutionRequest{})
+          	elapsed := time.Since(start)
+          	var myErr *mysql.MySQLError
+          	require.ErrorAs(t, rawErr, &myErr)
+          	require.Equal(t, uint16(1205), myErr.Number)
+          	require.Equal(t, 0, adapter.commitCalls)
+          	require.Equal(t, 1, adapter.rollbackCalls)
+          	require.NoError(t, adapter.rollbackErr)
+          	var n int
+          	require.NoError(t, db.QueryRowContext(ctx, "SELECT n FROM "+table+" WHERE id=2").Scan(&n))
+          	require.Zero(t, n)
+          	require.Equal(t, persistence.ErrPersistenceSystemLimitExceeded, persistence.LastAttemptError(err))
+          	require.True(t, persistence.OperationPossiblySucceeded(err))
+          	t.Logf("mysql_errno=%d elapsed=%s commit_calls=%d successful_rollbacks=%d row2_after_rollback=%d possible_commit=%t last_attempt=%T wrapper=%T", myErr.Number, elapsed, adapter.commitCalls, adapter.rollbackCalls, n, persistence.OperationPossiblySucceeded(err), persistence.LastAttemptError(err), err)
+          }
+          DOT_LOCK_TEST
+          cat > service/history/shard/precommit_recovery_impact_lab_test.go <<'DOT_SHARD_TEST'
+          package shard
+
+          import (
+          	"context"
+          	"testing"
+          	"time"
+
+          	"github.com/stretchr/testify/require"
+          	"go.temporal.io/api/serviceerror"
+          	"go.temporal.io/server/common/backoff"
+          	"go.temporal.io/server/common/persistence"
+          	"go.temporal.io/server/common/persistence/client"
+          	"go.uber.org/mock/gomock"
+          )
+
+          // Compares the real shard state transition with the patched retry wrapper
+          // against the definite-failure control. This is not an actual proposed SQL
+          // classification fix, nor a live database throughput benchmark.
+          func TestPreCommitRecoveryImpactLab(t *testing.T) {
+          	for _, tc := range []struct {
+          		name      string
+          		uncertain bool
+          	}{
+          		{"classified_uncertain", true},
+          		{"definitive_failure_control", false},
+          	} {
+          		t.Run(tc.name, func(t *testing.T) {
+          			s := &contextSuite{}
+          			s.SetT(t)
+          			s.SetupTest()
+          			shard := s.mockShard
+          			shard.stateLock.Lock()
+          			shard.state = contextStateAcquired
+          			shard.stateLock.Unlock()
+
+          			manager := persistence.NewMockExecutionManager(gomock.NewController(t))
+          			// Simulate a rejected retry after a precommit SQL failure.
+          			// The preceding lab demonstrates the SQL layer classifies it Unavailable.
+          			if tc.uncertain {
+          				gomock.InOrder(manager.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).Return(nil, serviceerror.NewUnavailable("precommit failure; no commit")),
+          					manager.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).Return(nil, persistence.ErrPersistenceSystemLimitExceeded))
+          			} else {
+          				manager.EXPECT().UpdateWorkflowExecution(gomock.Any(), gomock.Any()).Return(nil, persistence.ErrPersistenceSystemLimitExceeded)
+          			}
+          			retry := persistence.NewExecutionPersistenceRetryableClient(manager, backoff.NewConstantDelayRetryPolicy(time.Millisecond).WithMaximumAttempts(2), client.IsPersistenceTransientError)
+          			_, err := retry.UpdateWorkflowExecution(context.Background(), &persistence.UpdateWorkflowExecutionRequest{})
+          			require.Equal(t, persistence.ErrPersistenceSystemLimitExceeded, persistence.LastAttemptError(err))
+
+          			entered, release := make(chan struct{}), make(chan struct{})
+          			if tc.uncertain {
+          				s.mockHistoryEngine.EXPECT().NotifyNewTasks(gomock.Any()).AnyTimes()
+          				s.mockShardManager.EXPECT().UpdateShard(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, _ *persistence.UpdateShardRequest) error {
+          					close(entered)
+          					<-release
+          					return nil
+          				}).Times(1)
+          			}
+          			released := false
+          			defer func() {
+          				if !released {
+          					close(release)
+          				}
+          			}()
+          			shard.rLock()
+          			rid := shard.getRangeIDLocked()
+          			shard.rUnlock()
+          			_ = shard.handleWriteError(rid, err)
+          			if tc.uncertain {
+          				select {
+          				case <-entered:
+          				case <-time.After(3 * time.Second):
+          					t.Fatal("expected shard reacquisition")
+          				}
+          			}
+          			rejected := 0
+          			for i := 0; i < 100; i++ {
+          				stateErr := shard.errorByState()
+          				if stateErr != nil {
+          					require.ErrorIs(t, stateErr, ErrShardStatusUnknown)
+          					rejected++
+          				}
+          			}
+          			if tc.uncertain {
+          				require.Equal(t, 100, rejected)
+          			} else {
+          				require.Zero(t, rejected)
+          			}
+          			close(release)
+          			released = true
+          			require.Eventually(t, func() bool { return shard.errorByState() == nil }, 3*time.Second, time.Millisecond)
+          			shard.rLock()
+          			finalRange := shard.getRangeIDLocked()
+          			shard.rUnlock()
+          			if tc.uncertain {
+          				require.Equal(t, rid+1, finalRange)
+          			} else {
+          				require.Equal(t, rid, finalRange)
+          			}
+          			t.Logf("same_shard_admission_checks=100 status_unknown=%d range_before=%d range_after=%d final_error=%T", rejected, rid, finalRange, persistence.LastAttemptError(err))
+          		})
+          	}
+          }
+          DOT_SHARD_TEST
+          cat > /tmp/temporal-retry-fix.patch <<'DOT_PATCH'
+          diff --git a/common/persistence/error_type.go b/common/persistence/error_type.go
+          --- a/common/persistence/error_type.go
+          +++ b/common/persistence/error_type.go
+          @@ -1,7 +1,34 @@
+           package persistence
+ 
+          -import "go.temporal.io/api/serviceerror"
+          +import (
+          +	"fmt"
+ 
+          +	"go.temporal.io/api/serviceerror"
+          +)
+          +
+          +// possiblyCommittedError is the error of a retried write whose last attempt did not commit, but which an earlier
+          +// attempt may have committed. It does not implement Unwrap, so that nothing mistakes the outcome of the last attempt
+          +// for the outcome of the write. LastAttemptError returns the error of the last attempt.
+          +type possiblyCommittedError struct {
+          +	lastErr    error
+          +	inDoubtErr error
+          +}
+          +
+          +func (e *possiblyCommittedError) Error() string {
+          +	return fmt.Sprintf("%v (an earlier attempt may have committed: %v)", e.lastErr, e.inDoubtErr)
+          +}
+          +
+          +// LastAttemptError returns the error of the last attempt of a write that returned err. Callers use type switches on
+          +// that error to decide how to handle the failure. Call OperationPossiblySucceeded with err first, because the error of
+          +// the last attempt does not tell whether an earlier attempt may have committed.
+          +func LastAttemptError(err error) error {
+          +	if e, ok := err.(*possiblyCommittedError); ok {
+          +		return e.lastErr
+          +	}
+          +	return err
+          +}
+          +
+          +// OperationPossiblySucceeded returns whether a write that returned err may have committed.
+           func OperationPossiblySucceeded(err error) bool {
+           	switch err.(type) {
+           	case *CurrentWorkflowConditionFailedError,
+          diff --git a/common/persistence/persistence_retryable_clients.go b/common/persistence/persistence_retryable_clients.go
+          --- a/common/persistence/persistence_retryable_clients.go
+          +++ b/common/persistence/persistence_retryable_clients.go
+          @@ -204,6 +204,33 @@ func (p *executionRetryablePersistenceClient) GetHistoryBranchUtil() HistoryBran
+           	return p.persistence.GetHistoryBranchUtil()
+           }
+ 
+          +// retryTaskWrite retries a write that can add history tasks. The shard must learn when such a write may have
+          +// committed, because it must not read past the task IDs of that write. Most definite failures only tell that the
+          +// attempt that returned them did not commit. If an earlier attempt may have committed, retryTaskWrite returns an error
+          +// for which OperationPossiblySucceeded is true, and from which LastAttemptError returns the error of the last attempt.
+          +func (p *executionRetryablePersistenceClient) retryTaskWrite(
+          +	ctx context.Context,
+          +	op backoff.OperationCtx,
+          +) error {
+          +	var inDoubtErr error
+          +	err := backoff.ThrottleRetryContext(ctx, func(ctx context.Context) error {
+          +		err := op(ctx)
+          +		if err != nil && OperationPossiblySucceeded(err) {
+          +			inDoubtErr = err
+          +		}
+          +		return err
+          +	}, p.policy, p.isRetryable)
+          +
+          +	if inDoubtErr == nil || OperationPossiblySucceeded(err) {
+          +		return err
+          +	}
+          +	if _, ok := err.(*ShardOwnershipLostError); ok {
+          +		// The shard has a new range ID, so no earlier attempt can commit anymore.
+          +		return err
+          +	}
+          +	return &possiblyCommittedError{lastErr: err, inDoubtErr: inDoubtErr}
+          +}
+          +
+           func (p *executionRetryablePersistenceClient) CreateWorkflowExecution(
+           	ctx context.Context,
+           	request *CreateWorkflowExecutionRequest,
+          @@ -215,7 +242,7 @@ func (p *executionRetryablePersistenceClient) CreateWorkflowExecution(
+           		return err
+           	}
+ 
+          -	err := backoff.ThrottleRetryContext(ctx, op, p.policy, p.isRetryable)
+          +	err := p.retryTaskWrite(ctx, op)
+           	return response, err
+           }
+ 
+          @@ -245,7 +272,7 @@ func (p *executionRetryablePersistenceClient) SetWorkflowExecution(
+           		return err
+           	}
+ 
+          -	err := backoff.ThrottleRetryContext(ctx, op, p.policy, p.isRetryable)
+          +	err := p.retryTaskWrite(ctx, op)
+           	return response, err
+           }
+ 
+          @@ -260,7 +287,7 @@ func (p *executionRetryablePersistenceClient) UpdateWorkflowExecution(
+           		return err
+           	}
+ 
+          -	err := backoff.ThrottleRetryContext(ctx, op, p.policy, p.isRetryable)
+          +	err := p.retryTaskWrite(ctx, op)
+           	return response, err
+           }
+ 
+          @@ -275,7 +302,7 @@ func (p *executionRetryablePersistenceClient) ConflictResolveWorkflowExecution(
+           		return err
+           	}
+ 
+          -	err := backoff.ThrottleRetryContext(ctx, op, p.policy, p.isRetryable)
+          +	err := p.retryTaskWrite(ctx, op)
+           	return response, err
+           }
+ 
+          @@ -339,7 +366,7 @@ func (p *executionRetryablePersistenceClient) AddHistoryTasks(
+           		return p.persistence.AddHistoryTasks(ctx, request)
+           	}
+ 
+          -	return backoff.ThrottleRetryContext(ctx, op, p.policy, p.isRetryable)
+          +	return p.retryTaskWrite(ctx, op)
+           }
+ 
+           func (p *executionRetryablePersistenceClient) GetHistoryTasks(
+          DOT_PATCH
+          export TEMPORAL_LAB_MYSQL=1 TEMPORAL_LAB_MYSQL_PASSWORD=lab-root-only
+          echo '=== v1.31.0 original, live MySQL ==='
+          go test -p 4 -count=1 -timeout 10m -v -run '^TestMySQLLostCommitUncertaintyLab$' ./service/history/shard
+          git apply --check /tmp/temporal-retry-fix.patch
+          git apply /tmp/temporal-retry-fix.patch
+          echo '=== v1.31.0 with the two-file #14067 core backport, live MySQL ==='
+          TEMPORAL_LAB_EXPECT_PATCHED=1 go test -p 4 -count=1 -timeout 10m -v -run '^TestMySQLLostCommitUncertaintyLab$' ./service/history/shard
+          echo '=== actual InnoDB row-lock timeout and rollback ==='
+          go test -p 4 -count=1 -timeout 5m -v -run '^TestRealMySQLPreCommitLockTimeoutLab$' ./common/persistence/sql
+          echo '=== isolated shard recovery state transition ==='
+          go test -p 4 -count=1 -timeout 5m -v -run '^TestPreCommitRecoveryImpactLab$' ./service/history/shard
+  full-pr:
+    name: Full upstream regression tests (${{ matrix.variant }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [without-fix, with-fix]
+    services:
+      mysql:
+        image: mysql:8.4.13@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea
+        env:
+          MYSQL_ROOT_PASSWORD: lab-root-only
+          MYSQL_ROOT_HOST: '%'
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -plab-root-only"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
+    steps:
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Initialize isolated test user
+        run: |
+          docker exec "${{ job.services.mysql.id }}" mysql -uroot -plab-root-only -e "SELECT VERSION(); CREATE USER 'temporal'@'%' IDENTIFIED BY 'temporal'; GRANT ALL PRIVILEGES ON *.* TO 'temporal'@'%';"
+      - name: Run upstream functional regressions on MySQL
+        shell: bash
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euxo pipefail
+          git init upstream
+          cd upstream
+          git remote add origin https://github.com/temporalio/temporal.git
+          git fetch --depth=2 origin pull/14067/head
+          git checkout --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = 08149f44e7f652ec3b47761f057b6e7f4cf0258e
+          echo "Pinned PR parent: $(git rev-parse HEAD^)"
+          git diff --name-only HEAD^ HEAD
+          if [ "$VARIANT" = without-fix ]; then
+            # Keep upstream regression tests; reverse only the production changes in the PR.
+            git diff HEAD^ HEAD -- common/persistence/error_type.go common/persistence/persistence_retryable_clients.go service/history/interfaces/shard_context.go service/history/shard/context_impl.go service/history/workflow/context.go service/history/workflow/transaction_impl.go > /tmp/production.patch
+            test -s /tmp/production.patch
+            git apply --reverse --check /tmp/production.patch
+            git apply --reverse /tmp/production.patch
+          fi
+          git diff --stat
+          export TEMPORAL_VERSION_CHECK_DISABLED=1
+          go test -p 4 -count=1 -timeout 15m -v ./tests -run 'Test(ContinueAsNew|Workflow)TestSuite/TestFirstWorkflowTaskAfter(InDoubtContinueAsNew|LostCreateReply)' -args -persistenceType=sql -persistenceDriver=mysql8
