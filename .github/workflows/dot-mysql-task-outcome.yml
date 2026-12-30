@@ -1,0 +1,89 @@
+name: Isolated MySQL task outcome A-B
+on:
+  push:
+    branches: ['dot-lab/mysql-definite-outcome-20261230']
+    paths:
+      - '.github/workflows/dot-mysql-task-outcome.yml'
+      - 'lab/mysql-task-outcome/**'
+permissions:
+  contents: read
+jobs:
+  compare:
+    name: MySQL task outcome (${{ matrix.variant }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, prototype]
+    services:
+      mysql:
+        image: mysql:8.4.13@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea
+        env:
+          MYSQL_ROOT_PASSWORD: lab-root-only
+          MYSQL_ROOT_HOST: '%'
+        ports:
+          - 13306:3306
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -plab-root-only"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Prepare pinned upstream and same tests
+        shell: bash
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euxo pipefail
+          git init upstream
+          git -C upstream remote add origin https://github.com/temporalio/temporal.git
+          git -C upstream fetch --depth=1 origin 08149f44e7f652ec3b47761f057b6e7f4cf0258e
+          git -C upstream checkout --detach FETCH_HEAD
+          test "$(git -C upstream rev-parse HEAD)" = 08149f44e7f652ec3b47761f057b6e7f4cf0258e
+          cp lab/mysql-task-outcome/mysql_task_outcome_lab_test.go upstream/service/history/shard/
+          cp lab/mysql-task-outcome/task_outcome_phase_lab_test.go upstream/common/persistence/sql/
+          if [ "$VARIANT" = prototype ]; then
+            git -C upstream apply --check "$PWD/lab/mysql-task-outcome/prototype.patch"
+            git -C upstream apply "$PWD/lab/mysql-task-outcome/prototype.patch"
+          fi
+          git -C upstream diff --stat
+          docker exec "${{ job.services.mysql.id }}" mysql -uroot -plab-root-only -e "SELECT VERSION(); CREATE USER 'temporal'@'%' IDENTIFIED BY 'temporal'; GRANT ALL PRIVILEGES ON *.* TO 'temporal'@'%';"
+      - name: Compare phase classification and live task writes
+        working-directory: upstream
+        shell: bash
+        env:
+          VARIANT: ${{ matrix.variant }}
+          TEMPORAL_LAB_MYSQL: '1'
+          TEMPORAL_LAB_MYSQL_PASSWORD: lab-root-only
+          TEMPORAL_VERSION_CHECK_DISABLED: '1'
+        run: |
+          set -euxo pipefail
+          export TEMPORAL_LAB_EXPECT_OPT=0
+          if [ "$VARIANT" = prototype ]; then export TEMPORAL_LAB_EXPECT_OPT=1; fi
+          go test -p 4 -tags disable_grpc_modules,test_dep -count=1 -timeout 10m -v ./common/persistence/sql -run '^TestTaskOutcomePhaseLab$' | tee ../phase.log
+          go test -p 4 -tags disable_grpc_modules,test_dep -count=1 -timeout 10m -v ./service/history/shard -run '^TestMySQLTaskOutcomeLab$' | tee ../mysql-task.log
+      - name: Upstream dispatch safety regressions
+        if: success()
+        working-directory: upstream
+        shell: bash
+        env:
+          TEMPORAL_VERSION_CHECK_DISABLED: '1'
+        run: |
+          set -euxo pipefail
+          go test -tags disable_grpc_modules,test_dep -p 4 -count=1 -timeout 15m -v ./tests -run 'Test(ContinueAsNew|Workflow)TestSuite/TestFirstWorkflowTaskAfter(InDoubtContinueAsNew|LostCreateReply)' -args -persistenceType=sql -persistenceDriver=mysql8 | tee ../dispatch.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sql-task-outcome-${{ matrix.variant }}
+          path: |
+            phase.log
+            mysql-task.log
+            dispatch.log
+          if-no-files-found: ignore
