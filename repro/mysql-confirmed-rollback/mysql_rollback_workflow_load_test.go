@@ -16,6 +16,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	enumspb "go.temporal.io/api/enums/v1"
+	"go.temporal.io/api/serviceerror"
 	sdkclient "go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/worker"
 	"go.temporal.io/sdk/workflow"
@@ -28,12 +29,11 @@ import (
 	"go.temporal.io/server/service/history/tasks"
 	"go.temporal.io/server/tests/testcore"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 // Repair a deliberately skipped workflow task through the actual HistoryService
-// AddTasks RPC. A real MySQL row lock produces two persistence timeouts. After
-// releasing the lock, retry AddTasks and verify the actual workflow history.
+// AddTasks RPC. A fixed real MySQL row-lock window produces persistence timeouts. After
+// unlocking, wait for the initial RPC or retry AddTasks and verify workflow history.
 // During each load window, three workers issue ordinary no-op workflows on the
 // other shard. The target shard is intentionally restricted to the repair
 // workload to avoid unrelated write failures obscuring the effect of AddTasks.
@@ -141,39 +141,58 @@ func TestMySQLRollbackWorkflowLoad(t *testing.T) {
 		req := &historyservice.AddTasksRequest{ShardId: repairShard, Tasks: []*historyservice.AddTasksRequest_Task{{CategoryId: int32(task.GetCategory().ID()), Blob: blob}}}
 		before := rangeID(c)
 		var faultDuration time.Duration
+		var timeoutDelta, timeoutsBefore int64
+		timeoutCount := func() int64 {
+			var count int64
+			require.NoError(t, admin.QueryRowContext(c, "SELECT SUM_ERROR_RAISED FROM performance_schema.events_errors_summary_global_by_error WHERE ERROR_NUMBER=1205").Scan(&count))
+			return count
+		}
+		var initialCode codes.Code
+		released := time.Now()
+		attempts := 0
 		if fault {
+			timeoutsBefore = timeoutCount()
 			lock, err := admin.BeginTx(c, nil)
 			require.NoError(t, err)
 			defer lock.Rollback()
 			require.NoError(t, lock.QueryRowContext(c, "SELECT range_id FROM shards WHERE shard_id=? FOR UPDATE", repairShard).Scan(&before))
 			faultStart := time.Now()
+			// A fixed lock-hold window makes the exposure identical on both
+			// variants, regardless of outer RPC retries or shard recovery.
 			faultCtx, faultCancel := context.WithTimeout(c, 8*time.Second)
-			faultErr := add(faultCtx, req)
-			faultCancel()
-			faultDuration = time.Since(faultStart)
-			// Always release the lock before checking assertions.
+			defer faultCancel()
+			firstResult := make(chan error, 1)
+			go func() { firstResult <- add(faultCtx, req) }()
+			time.Sleep(2400 * time.Millisecond)
+			released = time.Now()
+			faultDuration = released.Sub(faultStart)
 			require.NoError(t, lock.Rollback())
-			require.Error(t, faultErr)
-			require.Equal(t, codes.Unavailable, status.Code(faultErr))
-			require.Contains(t, faultErr.Error(), "1205")
-			// Each SQL attempt waits about one second; this validates that the
-			// fault remained active across the persistence retries.
-			require.Greater(t, faultDuration, 1700*time.Millisecond)
-		}
-		released := time.Now()
-		attempts := 0
-		for {
-			attempts++
-			err := add(c, req)
-			if err == nil {
-				break
+			// The first RPC can succeed after the lock is released if the
+			// server retries it. Do not submit a duplicate in that case.
+			faultErr := <-firstResult
+			attempts = 1
+			if faultErr != nil {
+				initialCode = serviceerror.ToStatus(faultErr).Code()
+				require.Contains(t, []codes.Code{codes.Unavailable, codes.DeadlineExceeded}, initialCode, "initial RPC error: %v", faultErr)
 			}
+			err = faultErr
+		} else {
+			err = add(c, req)
+			attempts = 1
+		}
+		for err != nil {
 			require.NoError(t, c.Err(), "AddTasks did not recover: %v", err)
+			attempts++
 			time.Sleep(10 * time.Millisecond)
+			err = add(c, req)
 		}
 		accepted := time.Since(released)
 		require.NoError(t, run.Get(c, nil))
 		completed := time.Since(released)
+		if fault {
+			timeoutDelta = timeoutCount() - timeoutsBefore
+			require.GreaterOrEqual(t, timeoutDelta, int64(2), "expected actual MySQL lock timeouts in the fixed fault window")
+		}
 		// Use the timestamp recorded in the real server's workflow history,
 		// not merely a successful persistence write or an SDK return.
 		iter := env.SdkClient().GetWorkflowHistory(c, id, run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
@@ -193,7 +212,7 @@ func TestMySQLRollbackWorkflowLoad(t *testing.T) {
 		require.False(t, started.Before(released), "workflow task started before the repair")
 		after := rangeID(c)
 		s := repairSample{float64(started.Sub(released).Microseconds()) / 1000, float64(completed.Microseconds()) / 1000, float64(accepted.Microseconds()) / 1000, after - before}
-		t.Logf("REPAIR_RESULT variant=%s round=%d phase=%s fault_ms=%.3f range_before=%d range_after=%d reacquire_delta=%d add_attempts=%d release_to_add_ms=%.3f release_to_task_started_ms=%.3f release_to_completed_ms=%.3f started_count=%d", variant, round, phase, float64(faultDuration.Microseconds())/1000, before, after, s.rangeDelta, attempts, s.addAcceptedMs, s.recoveryToStartedMs, s.recoveryToCompletedMs, startedCount)
+		t.Logf("REPAIR_RESULT variant=%s round=%d phase=%s fault_ms=%.3f mysql1205_delta=%d initial_rpc_code=%s range_before=%d range_after=%d reacquire_delta=%d add_attempts=%d release_to_add_ms=%.3f release_to_task_started_ms=%.3f release_to_completed_ms=%.3f started_count=%d", variant, round, phase, float64(faultDuration.Microseconds())/1000, timeoutDelta, initialCode.String(), before, after, s.rangeDelta, attempts, s.addAcceptedMs, s.recoveryToStartedMs, s.recoveryToCompletedMs, startedCount)
 		return s
 	}
 	// Warm up both shard owners and the SDK worker before timing.
