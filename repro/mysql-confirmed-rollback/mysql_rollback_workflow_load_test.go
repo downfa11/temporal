@@ -24,6 +24,7 @@ import (
 	"go.temporal.io/server/api/historyservice/v1"
 	"go.temporal.io/server/common"
 	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/persistence"
 	"go.temporal.io/server/common/persistence/serialization"
 	"go.temporal.io/server/common/testing/testhooks"
 	"go.temporal.io/server/service/history/tasks"
@@ -120,7 +121,10 @@ func TestMySQLRollbackWorkflowLoad(t *testing.T) {
 	type repairSample struct {
 		recoveryToStartedMs, recoveryToCompletedMs, addAcceptedMs float64
 		rangeDelta                                                int64
+		startedCount                                              int
+		completed                                                 bool
 	}
+	var verificationFailures []string
 	repair := func(round int, phase string, fault bool) repairSample {
 		c, cancel := context.WithTimeout(ctx, 25*time.Second)
 		defer cancel()
@@ -187,20 +191,27 @@ func TestMySQLRollbackWorkflowLoad(t *testing.T) {
 			err = add(c, req)
 		}
 		accepted := time.Since(released)
-		require.NoError(t, run.Get(c, nil))
+		t.Logf("REPAIR_ACCEPTED variant=%s round=%d phase=%s workflow=%s run=%s add_attempts=%d release_to_add_ms=%.3f", variant, round, phase, id, run.GetRunID(), attempts, float64(accepted.Microseconds())/1000)
+		// Completion deadline is measured from lock-release initiation (or
+		// first AddTasks for healthy trials), not from the end of SDK polling.
+		waitCtx, waitCancel := context.WithDeadline(c, released.Add(10*time.Second))
+		waitErr := run.Get(waitCtx, nil)
+		waitCancel()
 		completed := time.Since(released)
+		diagCtx, diagCancel := context.WithTimeout(ctx, 5*time.Second)
+		defer diagCancel()
 		if fault {
 			timeoutDelta = timeoutCount() - timeoutsBefore
 			require.GreaterOrEqual(t, timeoutDelta, int64(2), "expected actual MySQL lock timeouts in the fixed fault window")
 		}
-		// Use the timestamp recorded in the real server's workflow history,
-		// not merely a successful persistence write or an SDK return.
-		iter := env.SdkClient().GetWorkflowHistory(c, id, run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+		iter := env.SdkClient().GetWorkflowHistory(diagCtx, id, run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
 		var started time.Time
+		var eventTypes []string
 		startedCount := 0
 		for iter.HasNext() {
 			event, err := iter.Next()
 			require.NoError(t, err)
+			eventTypes = append(eventTypes, event.GetEventType().String())
 			if event.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED {
 				startedCount++
 				if started.IsZero() {
@@ -208,11 +219,54 @@ func TestMySQLRollbackWorkflowLoad(t *testing.T) {
 				}
 			}
 		}
-		require.Equal(t, 1, startedCount, "no duplicate workflow task starts expected")
-		require.False(t, started.Before(released), "workflow task started before the repair")
-		after := rangeID(c)
-		s := repairSample{float64(started.Sub(released).Microseconds()) / 1000, float64(completed.Microseconds()) / 1000, float64(accepted.Microseconds()) / 1000, after - before}
-		t.Logf("REPAIR_RESULT variant=%s round=%d phase=%s fault_ms=%.3f mysql1205_delta=%d initial_rpc_code=%s range_before=%d range_after=%d reacquire_delta=%d add_attempts=%d release_to_add_ms=%.3f release_to_task_started_ms=%.3f release_to_completed_ms=%.3f started_count=%d", variant, round, phase, float64(faultDuration.Microseconds())/1000, timeoutDelta, initialCode.String(), before, after, s.rangeDelta, attempts, s.addAcceptedMs, s.recoveryToStartedMs, s.recoveryToCompletedMs, startedCount)
+		if !started.IsZero() {
+			require.False(t, started.Before(released), "workflow task started before the repair")
+		}
+		after := rangeID(diagCtx)
+		s := repairSample{recoveryToStartedMs: -1, recoveryToCompletedMs: -1, addAcceptedMs: float64(accepted.Microseconds()) / 1000, rangeDelta: after - before, startedCount: startedCount, completed: waitErr == nil}
+		if !started.IsZero() {
+			s.recoveryToStartedMs = float64(started.Sub(released).Microseconds()) / 1000
+		}
+		if waitErr == nil {
+			s.recoveryToCompletedMs = float64(completed.Microseconds()) / 1000
+		}
+		if waitErr != nil || startedCount != 1 {
+			// Retain the failed observation, including a bounded SQL snapshot.
+			// A missing row at this point is not proof the row never existed.
+			var persistedKeys []int64
+			rows, queryErr := admin.QueryContext(diagCtx, "SELECT task_id, data, data_encoding FROM transfer_tasks WHERE shard_id=? ORDER BY task_id LIMIT 5000", repairShard)
+			if queryErr == nil {
+				serializer := serialization.NewSerializer()
+				for rows.Next() {
+					var key int64
+					var data []byte
+					var encoding string
+					if scanErr := rows.Scan(&key, &data, &encoding); scanErr != nil {
+						queryErr = scanErr
+						break
+					}
+					task, decodeErr := serializer.DeserializeTask(tasks.CategoryTransfer, persistence.NewDataBlob(data, encoding))
+					if decodeErr == nil && task.GetWorkflowID() == id && task.GetRunID() == run.GetRunID() {
+						persistedKeys = append(persistedKeys, key)
+					}
+				}
+				if queryErr == nil {
+					queryErr = rows.Err()
+				}
+				_ = rows.Close()
+			}
+			t.Logf("REPAIR_MISS variant=%s round=%d phase=%s workflow=%s run=%s wait_error=%v started_count=%d event_types=%v persisted_transfer_keys=%v sql_snapshot_error=%v", variant, round, phase, id, run.GetRunID(), waitErr, startedCount, eventTypes, persistedKeys, queryErr)
+			verificationFailures = append(verificationFailures, fmt.Sprintf("%s/%d/%s started=%d completion=%v", phase, round, id, startedCount, waitErr))
+			// Only terminate the disposable test workflow after collecting the
+			// missed observation. Do not count cleanup as a completed workflow.
+			if waitErr != nil {
+				cleanupCtx, cleanupCancel := context.WithTimeout(ctx, 5*time.Second)
+				cleanupErr := env.SdkClient().TerminateWorkflow(cleanupCtx, id, run.GetRunID(), "benchmark completion window exceeded")
+				cleanupCancel()
+				t.Logf("REPAIR_CLEANUP variant=%s workflow=%s error=%v", variant, id, cleanupErr)
+			}
+		}
+		t.Logf("REPAIR_RESULT variant=%s round=%d phase=%s fault_ms=%.3f mysql1205_delta=%d initial_rpc_code=%s range_before=%d range_after=%d reacquire_delta=%d add_attempts=%d release_to_add_ms=%.3f release_to_task_started_ms=%.3f release_to_completed_ms=%.3f started_count=%d completed=%t", variant, round, phase, float64(faultDuration.Microseconds())/1000, timeoutDelta, initialCode.String(), before, after, s.rangeDelta, attempts, s.addAcceptedMs, s.recoveryToStartedMs, s.recoveryToCompletedMs, startedCount, s.completed)
 		return s
 	}
 	// Warm up both shard owners and the SDK worker before timing.
@@ -270,18 +324,30 @@ func TestMySQLRollbackWorkflowLoad(t *testing.T) {
 		elapsed := time.Since(began)
 		starts, completions, adds := []float64{}, []float64{}, []float64{}
 		var rangeDelta int64
+		var repairStarted, repairCompleted, duplicateStarts int
 		for _, s := range samples {
-			starts = append(starts, s.recoveryToStartedMs)
-			completions = append(completions, s.recoveryToCompletedMs)
+			if s.recoveryToStartedMs >= 0 {
+				repairStarted++
+				starts = append(starts, s.recoveryToStartedMs)
+			}
+			if s.startedCount > 1 {
+				duplicateStarts++
+			}
+			if s.completed {
+				repairCompleted++
+				completions = append(completions, s.recoveryToCompletedMs)
+			}
 			adds = append(adds, s.addAcceptedMs)
 			rangeDelta += s.rangeDelta
 		}
-		t.Logf("WORKLOAD_RESULT variant=%s round=%d phase=%s elapsed_ms=%.3f repair_completed=%d background_completed=%d background_errors=%d total_workflows_per_sec=%.3f range_delta=%d repair_add_p50_ms=%.3f repair_add_p95_ms=%.3f repair_started_p50_ms=%.3f repair_started_p95_ms=%.3f repair_completed_p50_ms=%.3f repair_completed_p95_ms=%.3f background_p50_ms=%.3f background_p95_ms=%.3f",
-			variant, round, phase, float64(elapsed.Microseconds())/1000, len(samples), len(healthyLatencies), len(errors), float64(len(samples)+len(healthyLatencies))/elapsed.Seconds(), rangeDelta,
+		t.Logf("WORKLOAD_RESULT variant=%s round=%d phase=%s elapsed_ms=%.3f repair_attempted=%d repair_started=%d repair_completed=%d repair_incomplete=%d duplicate_starts=%d background_completed=%d background_errors=%d total_workflows_per_sec=%.3f range_delta=%d repair_add_p50_ms=%.3f repair_add_p95_ms=%.3f repair_started_p50_ms=%.3f repair_started_p95_ms=%.3f repair_completed_p50_ms=%.3f repair_completed_p95_ms=%.3f background_p50_ms=%.3f background_p95_ms=%.3f",
+			variant, round, phase, float64(elapsed.Microseconds())/1000, len(samples), repairStarted, repairCompleted, len(samples)-repairCompleted, duplicateStarts, len(healthyLatencies), len(errors), float64(repairCompleted+len(healthyLatencies))/elapsed.Seconds(), rangeDelta,
 			percentile(adds, .5), percentile(adds, .95), percentile(starts, .5), percentile(starts, .95), percentile(completions, .5), percentile(completions, .95), percentile(healthyLatencies, .5), percentile(healthyLatencies, .95))
 		require.NotEmpty(t, samples)
 		require.NotEmpty(t, healthyLatencies)
-		require.Empty(t, errors, strings.Join(errors, "; "))
+		if len(errors) > 0 {
+			verificationFailures = append(verificationFailures, fmt.Sprintf("background round=%d phase=%s errors=%d: %s", round, phase, len(errors), strings.Join(errors, "; ")))
+		}
 	}
 	for round := 1; round <= 3; round++ {
 		// Alternate ordering to reduce warmup and drift effects.
@@ -293,5 +359,10 @@ func TestMySQLRollbackWorkflowLoad(t *testing.T) {
 			runPhase(round, "healthy", false)
 		}
 	}
-	fmt.Printf("FULL_WORKFLOW_LOAD_VERIFIED variant=%s\n", variant)
+	fmt.Printf("FULL_WORKFLOW_LOAD_OBSERVED variant=%s verification_failures=%d\n", variant, len(verificationFailures))
+	if len(verificationFailures) > 0 {
+		t.Errorf("incomplete or duplicate workflow observations: %s", strings.Join(verificationFailures, "; "))
+	} else {
+		fmt.Printf("FULL_WORKFLOW_LOAD_VERIFIED variant=%s\n", variant)
+	}
 }

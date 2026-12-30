@@ -67,7 +67,7 @@ jobs:
           set -uo pipefail
           go test -tags disable_grpc_modules,test_dep -p 4 -count=1 -timeout 20m -v ./tests -run '^TestMySQLRollbackWorkflowLoad$' -args -persistenceType=sql -persistenceDriver=mysql8 > ../workflow-load.log 2>&1
           code=$?
-          grep -E 'WORKLOAD_CONFIG|WORKLOAD_RESULT|REPAIR_RESULT|FULL_WORKFLOW_LOAD_VERIFIED|^[[:space:]]+Error Trace:|^[[:space:]]+Error:|^[[:space:]]+expected:|^[[:space:]]+actual[[:space:]]*:|^--- (PASS|FAIL)|^FAIL|^ok[[:space:]]|^# |^panic:' ../workflow-load.log || true
+          grep -E 'WORKLOAD_CONFIG|WORKLOAD_RESULT|REPAIR_RESULT|REPAIR_MISS|REPAIR_ACCEPTED|REPAIR_CLEANUP|FULL_WORKFLOW_LOAD_OBSERVED|FULL_WORKFLOW_LOAD_VERIFIED|^[[:space:]]+Error Trace:|^[[:space:]]+Error:|^[[:space:]]+expected:|^[[:space:]]+actual[[:space:]]*:|^--- (PASS|FAIL)|^FAIL|^ok[[:space:]]|^# |^panic:' ../workflow-load.log || true
           if [ "$code" -ne 0 ]; then tail -n 40 ../workflow-load.log; fi
           exit "$code"
       - uses: actions/upload-artifact@v4
