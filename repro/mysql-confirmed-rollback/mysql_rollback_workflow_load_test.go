@@ -156,8 +156,8 @@ func TestMySQLRollbackWorkflowLoad(t *testing.T) {
 		attempts := 0
 		if fault {
 			timeoutsBefore = timeoutCount()
-			lock, err := admin.BeginTx(c, nil)
-			require.NoError(t, err)
+			lock, lockErr := admin.BeginTx(c, nil)
+			require.NoError(t, lockErr)
 			defer lock.Rollback()
 			require.NoError(t, lock.QueryRowContext(c, "SELECT range_id FROM shards WHERE shard_id=? FOR UPDATE", repairShard).Scan(&before))
 			faultStart := time.Now()
@@ -190,6 +190,11 @@ func TestMySQLRollbackWorkflowLoad(t *testing.T) {
 			time.Sleep(10 * time.Millisecond)
 			err = add(c, req)
 		}
+		// A failed first RPC must never be counted as an accepted repair.
+		if fault && initialCode != codes.OK {
+			require.GreaterOrEqual(t, attempts, 2, "failed initial RPC must be retried before acceptance")
+		}
+		require.NoError(t, err)
 		accepted := time.Since(released)
 		t.Logf("REPAIR_ACCEPTED variant=%s round=%d phase=%s workflow=%s run=%s add_attempts=%d release_to_add_ms=%.3f", variant, round, phase, id, run.GetRunID(), attempts, float64(accepted.Microseconds())/1000)
 		// Completion deadline is measured from lock-release initiation (or
