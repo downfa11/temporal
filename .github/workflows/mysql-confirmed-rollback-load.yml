@@ -1,0 +1,73 @@
+name: MySQL rollback workflow load
+on:
+  push:
+    branches: ['repro/mysql-confirmed-rollback-load']
+    paths:
+      - '.github/workflows/mysql-confirmed-rollback-load.yml'
+      - 'repro/mysql-confirmed-rollback/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    name: Workflow load (${{ matrix.variant }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, prototype]
+    services:
+      mysql:
+        image: mysql:8.4.13@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea
+        env:
+          MYSQL_ROOT_PASSWORD: load-root-only
+          MYSQL_ROOT_HOST: '%'
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -pload-root-only"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Prepare pinned upstream main and identical workload
+        shell: bash
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euxo pipefail
+          git init upstream
+          git -C upstream remote add origin https://github.com/temporalio/temporal.git
+          git -C upstream fetch --depth=1 origin 3d5633b060526deb3c357ed5158a7518b1004c45
+          git -C upstream checkout --detach FETCH_HEAD
+          test "$(git -C upstream rev-parse HEAD)" = 3d5633b060526deb3c357ed5158a7518b1004c45
+          cp repro/mysql-confirmed-rollback/mysql_rollback_workflow_load_test.go upstream/tests/
+          if [ "$VARIANT" = prototype ]; then
+            git -C upstream apply --check "$PWD/repro/mysql-confirmed-rollback/prototype.patch"
+            git -C upstream apply "$PWD/repro/mysql-confirmed-rollback/prototype.patch"
+          fi
+          git -C upstream diff --stat
+          docker exec "${{ job.services.mysql.id }}" mysql -uroot -pload-root-only -e "SET GLOBAL innodb_lock_wait_timeout=1; SELECT VERSION(),@@global.innodb_lock_wait_timeout; CREATE USER 'temporal'@'%' IDENTIFIED BY 'temporal'; GRANT ALL PRIVILEGES ON *.* TO 'temporal'@'%';"
+      - name: Actual Temporal server and SDK workflow workload
+        working-directory: upstream
+        shell: bash
+        env:
+          VARIANT: ${{ matrix.variant }}
+          MYSQL_WORKFLOW_LOAD_ENABLED: '1'
+          MYSQL_WORKFLOW_LOAD_VARIANT: ${{ matrix.variant }}
+          TEMPORAL_VERSION_CHECK_DISABLED: '1'
+        run: |
+          set -euxo pipefail
+          go test -tags disable_grpc_modules,test_dep -p 4 -count=1 -timeout 20m -v ./tests -run '^TestMySQLRollbackWorkflowLoad$' -args -persistenceType=sql -persistenceDriver=mysql8 | tee ../workflow-load.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: workflow-load-${{ matrix.variant }}
+          path: workflow-load.log
+          if-no-files-found: ignore

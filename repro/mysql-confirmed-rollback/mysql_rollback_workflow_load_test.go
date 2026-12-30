@@ -1,0 +1,278 @@
+package tests
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"math"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/go-sql-driver/mysql"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+	enumspb "go.temporal.io/api/enums/v1"
+	sdkclient "go.temporal.io/sdk/client"
+	"go.temporal.io/sdk/worker"
+	"go.temporal.io/sdk/workflow"
+	enumsspb "go.temporal.io/server/api/enums/v1"
+	"go.temporal.io/server/api/historyservice/v1"
+	"go.temporal.io/server/common"
+	"go.temporal.io/server/common/dynamicconfig"
+	"go.temporal.io/server/common/persistence/serialization"
+	"go.temporal.io/server/common/testing/testhooks"
+	"go.temporal.io/server/service/history/tasks"
+	"go.temporal.io/server/tests/testcore"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+// Repair a deliberately skipped workflow task through the actual HistoryService
+// AddTasks RPC. A real MySQL row lock produces two persistence timeouts. After
+// releasing the lock, retry AddTasks and verify the actual workflow history.
+// During each load window, three workers issue ordinary no-op workflows on the
+// other shard. The target shard is intentionally restricted to the repair
+// workload to avoid unrelated write failures obscuring the effect of AddTasks.
+func TestMySQLRollbackWorkflowLoad(t *testing.T) {
+	if os.Getenv("MYSQL_WORKFLOW_LOAD_ENABLED") != "1" {
+		t.Skip("requires disposable MySQL and a dedicated Temporal cluster")
+	}
+	env := testcore.NewEnv(t,
+		testcore.WithHistoryShardCount(2),
+		testcore.WithTestTimeout(5*time.Minute),
+		testcore.WithDisableTestloggerFailure(),
+		testcore.WithDynamicConfig(dynamicconfig.ShardUpdateMinInterval, time.Hour),
+		testcore.WithDynamicConfig(dynamicconfig.ShardUpdateMinTasksCompleted, 1000000),
+	)
+	ctx := env.Context()
+	variant := os.Getenv("MYSQL_WORKFLOW_LOAD_VARIANT")
+	cfg := env.GetTestCluster().TestBase().DefaultTestCluster.Config()
+	sqlCfg := cfg.DataStores[cfg.DefaultStore].SQL
+	require.NotNil(t, sqlCfg)
+	require.Equal(t, "mysql8", sqlCfg.PluginName)
+	mc := mysql.NewConfig()
+	mc.User, mc.Passwd, mc.Net, mc.Addr, mc.DBName = sqlCfg.User, sqlCfg.Password, sqlCfg.ConnectProtocol, sqlCfg.ConnectAddr, sqlCfg.DatabaseName
+	mc.Timeout, mc.ReadTimeout, mc.WriteTimeout = 3*time.Second, 10*time.Second, 10*time.Second
+	admin, err := sql.Open("mysql", mc.FormatDSN())
+	require.NoError(t, err)
+	defer admin.Close()
+	require.NoError(t, admin.PingContext(ctx))
+	var mysqlVersion string
+	var timeout int
+	require.NoError(t, admin.QueryRowContext(ctx, "SELECT VERSION(), @@global.innodb_lock_wait_timeout").Scan(&mysqlVersion, &timeout))
+	require.Equal(t, 1, timeout)
+	t.Logf("WORKLOAD_CONFIG variant=%s mysql=%s lock_wait_timeout=%d shards=2 background_clients=3", variant, mysqlVersion, timeout)
+
+	const repairShard = int32(1)
+	const healthyShard = int32(2)
+	var skip sync.Map // workflow ID -> channel containing the intercepted task.
+	env.InjectHook(testhooks.NewHook(
+		testhooks.HistoryTransferTaskInterceptor,
+		func(task tasks.Task, execute func()) {
+			if task.GetType() == enumsspb.TASK_TYPE_TRANSFER_WORKFLOW_TASK {
+				if ch, ok := skip.LoadAndDelete(task.GetWorkflowID()); ok {
+					ch.(chan tasks.Task) <- task
+					return
+				}
+			}
+			execute()
+		},
+	))
+
+	w := worker.New(env.SdkClient(), env.WorkerTaskQueue(), worker.Options{
+		DeadlockDetectionTimeout:               0,
+		MaxConcurrentWorkflowTaskExecutionSize: 16,
+		MaxConcurrentWorkflowTaskPollers:       4,
+	})
+	noopWorkflow := func(workflow.Context) error { return nil }
+	w.RegisterWorkflow(noopWorkflow)
+	require.NoError(t, w.Start())
+	defer w.Stop()
+
+	newID := func(shard int32) string {
+		for {
+			id := uuid.NewString()
+			if common.WorkflowIDToHistoryShard(env.NamespaceID().String(), id, 2) == shard {
+				return id
+			}
+		}
+	}
+	start := func(c context.Context, id string) (sdkclient.WorkflowRun, error) {
+		return env.SdkClient().ExecuteWorkflow(c, sdkclient.StartWorkflowOptions{
+			ID: id, TaskQueue: env.WorkerTaskQueue(),
+			WorkflowExecutionTimeout: time.Minute,
+			WorkflowTaskTimeout:      10 * time.Second,
+		}, noopWorkflow)
+	}
+	rangeID := func(c context.Context) int64 {
+		var id int64
+		require.NoError(t, admin.QueryRowContext(c, "SELECT range_id FROM shards WHERE shard_id=?", repairShard).Scan(&id))
+		return id
+	}
+	add := func(c context.Context, req *historyservice.AddTasksRequest) error {
+		_, err := env.GetTestCluster().HistoryClient().AddTasks(c, req)
+		return err
+	}
+	type repairSample struct {
+		recoveryToStartedMs, recoveryToCompletedMs, addAcceptedMs float64
+		rangeDelta                                                int64
+	}
+	repair := func(round int, phase string, fault bool) repairSample {
+		c, cancel := context.WithTimeout(ctx, 25*time.Second)
+		defer cancel()
+		id := newID(repairShard)
+		ch := make(chan tasks.Task, 1)
+		skip.Store(id, ch)
+		defer skip.Delete(id)
+		run, err := start(c, id)
+		require.NoError(t, err)
+		var task tasks.Task
+		select {
+		case task = <-ch:
+		case <-c.Done():
+			t.Fatal("did not intercept original workflow task")
+		}
+		blob, err := serialization.NewSerializer().SerializeTask(task)
+		require.NoError(t, err)
+		req := &historyservice.AddTasksRequest{ShardId: repairShard, Tasks: []*historyservice.AddTasksRequest_Task{{CategoryId: int32(task.GetCategory().ID()), Blob: blob}}}
+		before := rangeID(c)
+		var faultDuration time.Duration
+		if fault {
+			lock, err := admin.BeginTx(c, nil)
+			require.NoError(t, err)
+			defer lock.Rollback()
+			require.NoError(t, lock.QueryRowContext(c, "SELECT range_id FROM shards WHERE shard_id=? FOR UPDATE", repairShard).Scan(&before))
+			faultStart := time.Now()
+			faultCtx, faultCancel := context.WithTimeout(c, 8*time.Second)
+			faultErr := add(faultCtx, req)
+			faultCancel()
+			faultDuration = time.Since(faultStart)
+			// Always release the lock before checking assertions.
+			require.NoError(t, lock.Rollback())
+			require.Error(t, faultErr)
+			require.Equal(t, codes.Unavailable, status.Code(faultErr))
+			require.Contains(t, faultErr.Error(), "1205")
+			// Each SQL attempt waits about one second; this validates that the
+			// fault remained active across the persistence retries.
+			require.Greater(t, faultDuration, 1700*time.Millisecond)
+		}
+		released := time.Now()
+		attempts := 0
+		for {
+			attempts++
+			err := add(c, req)
+			if err == nil {
+				break
+			}
+			require.NoError(t, c.Err(), "AddTasks did not recover: %v", err)
+			time.Sleep(10 * time.Millisecond)
+		}
+		accepted := time.Since(released)
+		require.NoError(t, run.Get(c, nil))
+		completed := time.Since(released)
+		// Use the timestamp recorded in the real server's workflow history,
+		// not merely a successful persistence write or an SDK return.
+		iter := env.SdkClient().GetWorkflowHistory(c, id, run.GetRunID(), false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+		var started time.Time
+		startedCount := 0
+		for iter.HasNext() {
+			event, err := iter.Next()
+			require.NoError(t, err)
+			if event.GetEventType() == enumspb.EVENT_TYPE_WORKFLOW_TASK_STARTED {
+				startedCount++
+				if started.IsZero() {
+					started = event.GetEventTime().AsTime()
+				}
+			}
+		}
+		require.Equal(t, 1, startedCount, "no duplicate workflow task starts expected")
+		require.False(t, started.Before(released), "workflow task started before the repair")
+		after := rangeID(c)
+		s := repairSample{float64(started.Sub(released).Microseconds()) / 1000, float64(completed.Microseconds()) / 1000, float64(accepted.Microseconds()) / 1000, after - before}
+		t.Logf("REPAIR_RESULT variant=%s round=%d phase=%s fault_ms=%.3f range_before=%d range_after=%d reacquire_delta=%d add_attempts=%d release_to_add_ms=%.3f release_to_task_started_ms=%.3f release_to_completed_ms=%.3f started_count=%d", variant, round, phase, float64(faultDuration.Microseconds())/1000, before, after, s.rangeDelta, attempts, s.addAcceptedMs, s.recoveryToStartedMs, s.recoveryToCompletedMs, startedCount)
+		return s
+	}
+	// Warm up both shard owners and the SDK worker before timing.
+	for _, shard := range []int32{repairShard, healthyShard} {
+		run, err := start(ctx, newID(shard))
+		require.NoError(t, err)
+		require.NoError(t, run.Get(ctx, nil))
+	}
+	percentile := func(values []float64, p float64) float64 {
+		if len(values) == 0 {
+			return 0
+		}
+		sort.Float64s(values)
+		pos := int(math.Ceil(float64(len(values))*p)) - 1
+		if pos < 0 {
+			pos = 0
+		}
+		return values[pos]
+	}
+	runPhase := func(round int, phase string, fault bool) {
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		var healthyLatencies []float64
+		var errors []string
+		var samples []repairSample
+		began := time.Now()
+		deadline := began.Add(15 * time.Second)
+		for i := 0; i < 3; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for time.Now().Before(deadline) && ctx.Err() == nil {
+					c, cancel := context.WithTimeout(ctx, 12*time.Second)
+					started := time.Now()
+					run, err := start(c, newID(healthyShard))
+					if err == nil {
+						err = run.Get(c, nil)
+					}
+					ms := float64(time.Since(started).Microseconds()) / 1000
+					cancel()
+					mu.Lock()
+					if err != nil {
+						errors = append(errors, err.Error())
+					} else {
+						healthyLatencies = append(healthyLatencies, ms)
+					}
+					mu.Unlock()
+				}
+			}()
+		}
+		for time.Now().Before(deadline) && ctx.Err() == nil {
+			samples = append(samples, repair(round, phase, fault))
+		}
+		wg.Wait()
+		elapsed := time.Since(began)
+		starts, completions, adds := []float64{}, []float64{}, []float64{}
+		var rangeDelta int64
+		for _, s := range samples {
+			starts = append(starts, s.recoveryToStartedMs)
+			completions = append(completions, s.recoveryToCompletedMs)
+			adds = append(adds, s.addAcceptedMs)
+			rangeDelta += s.rangeDelta
+		}
+		t.Logf("WORKLOAD_RESULT variant=%s round=%d phase=%s elapsed_ms=%.3f repair_completed=%d background_completed=%d background_errors=%d total_workflows_per_sec=%.3f range_delta=%d repair_add_p50_ms=%.3f repair_add_p95_ms=%.3f repair_started_p50_ms=%.3f repair_started_p95_ms=%.3f repair_completed_p50_ms=%.3f repair_completed_p95_ms=%.3f background_p50_ms=%.3f background_p95_ms=%.3f",
+			variant, round, phase, float64(elapsed.Microseconds())/1000, len(samples), len(healthyLatencies), len(errors), float64(len(samples)+len(healthyLatencies))/elapsed.Seconds(), rangeDelta,
+			percentile(adds, .5), percentile(adds, .95), percentile(starts, .5), percentile(starts, .95), percentile(completions, .5), percentile(completions, .95), percentile(healthyLatencies, .5), percentile(healthyLatencies, .95))
+		require.NotEmpty(t, samples)
+		require.NotEmpty(t, healthyLatencies)
+		require.Empty(t, errors, strings.Join(errors, "; "))
+	}
+	for round := 1; round <= 3; round++ {
+		// Alternate ordering to reduce warmup and drift effects.
+		if round%2 == 1 {
+			runPhase(round, "healthy", false)
+			runPhase(round, "fault", true)
+		} else {
+			runPhase(round, "fault", true)
+			runPhase(round, "healthy", false)
+		}
+	}
+	fmt.Printf("FULL_WORKFLOW_LOAD_VERIFIED variant=%s\n", variant)
+}
