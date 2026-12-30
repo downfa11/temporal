@@ -1,0 +1,165 @@
+diff --git a/common/persistence/error_type.go b/common/persistence/error_type.go
+index dcede88..aea535e 100644
+--- a/common/persistence/error_type.go
++++ b/common/persistence/error_type.go
+@@ -2,9 +2,37 @@ package persistence
+ 
+ import "go.temporal.io/api/serviceerror"
+ 
++// TaskWriteNotCommittedError is internal outcome metadata for an otherwise
++// retryable AddHistoryTasks error. The SQL transaction did not attempt COMMIT
++// and either failed to begin or rolled back successfully.
++type TaskWriteNotCommittedError struct {
++	cause *serviceerror.Unavailable
++}
++
++func (e *TaskWriteNotCommittedError) Error() string { return e.cause.Error() }
++func (e *TaskWriteNotCommittedError) Unwrap() error { return e.cause }
++
++// MarkTaskWriteNotCommitted does not change existing definitive or context errors.
++func MarkTaskWriteNotCommitted(err error) error {
++	if unavailable, ok := err.(*serviceerror.Unavailable); ok {
++		return &TaskWriteNotCommittedError{cause: unavailable}
++	}
++	return err
++}
++
++// UnwrapTaskWriteNotCommitted restores the original error for policies,
++// metrics, and the caller after internal outcome handling is complete.
++func UnwrapTaskWriteNotCommitted(err error) error {
++	if outcome, ok := err.(*TaskWriteNotCommittedError); ok {
++		return outcome.cause
++	}
++	return err
++}
++
+ func OperationPossiblySucceeded(err error) bool {
+ 	switch err.(type) {
+-	case *CurrentWorkflowConditionFailedError,
++	case *TaskWriteNotCommittedError,
++		*CurrentWorkflowConditionFailedError,
+ 		*WorkflowConditionFailedError,
+ 		*WorkflowRunAlreadyExistsError,
+ 		*ConditionFailedError,
+diff --git a/common/persistence/persistence_metric_clients.go b/common/persistence/persistence_metric_clients.go
+index 6bcbefd..a2d653d 100644
+--- a/common/persistence/persistence_metric_clients.go
++++ b/common/persistence/persistence_metric_clients.go
+@@ -404,13 +404,14 @@ func (p *executionPersistenceClient) AddHistoryTasks(
+ 	caller := headers.GetCallerInfo(ctx).CallerName
+ 	startTime := time.Now().UTC()
+ 	defer func() {
+-		p.healthSignals.Record(request.ShardID, time.Since(startTime), retErr)
++		metricErr := UnwrapTaskWriteNotCommitted(retErr)
++		p.healthSignals.Record(request.ShardID, time.Since(startTime), metricErr)
+ 		var workflowID, runID string
+ 		if request != nil {
+ 			workflowID = request.WorkflowID
+ 		}
+-		p.recordRequestMetrics(metrics.PersistenceAddTasksScope, caller, time.Since(startTime), retErr)
+-		p.recordDataLossMetrics(metrics.PersistenceAddTasksScope, caller, retErr, workflowID, runID)
++		p.recordRequestMetrics(metrics.PersistenceAddTasksScope, caller, time.Since(startTime), metricErr)
++		p.recordDataLossMetrics(metrics.PersistenceAddTasksScope, caller, metricErr, workflowID, runID)
+ 	}()
+ 	return p.persistence.AddHistoryTasks(ctx, request)
+ }
+diff --git a/common/persistence/persistence_retryable_clients.go b/common/persistence/persistence_retryable_clients.go
+index 6c413fb..9f0dc37 100644
+--- a/common/persistence/persistence_retryable_clients.go
++++ b/common/persistence/persistence_retryable_clients.go
+@@ -335,11 +335,29 @@ func (p *executionRetryablePersistenceClient) AddHistoryTasks(
+ 	ctx context.Context,
+ 	request *AddHistoryTasksRequest,
+ ) error {
+-	op := func(ctx context.Context) error {
+-		return p.persistence.AddHistoryTasks(ctx, request)
++	var earlierUncertain bool
++	op := func(ctx context.Context) error {
++		err := p.persistence.AddHistoryTasks(ctx, request)
++		if _, ok := err.(*TaskWriteNotCommittedError); ok {
++			// A later confirmed rollback cannot establish the outcome of an
++			// earlier attempt. Retain the original conservative error in that case.
++			if earlierUncertain {
++				return UnwrapTaskWriteNotCommitted(err)
++			}
++			return err
++		}
++		if err != nil && OperationPossiblySucceeded(err) {
++			earlierUncertain = true
++		}
++		return err
+ 	}
+-
+-	return backoff.ThrottleRetryContext(ctx, op, p.policy, p.isRetryable)
++	isRetryable := p.isRetryable
++	if isRetryable != nil {
++		isRetryable = func(err error) bool {
++			return p.isRetryable(UnwrapTaskWriteNotCommitted(err))
++		}
++	}
++	return backoff.ThrottleRetryContext(ctx, op, p.policy, isRetryable)
+ }
+ 
+ func (p *executionRetryablePersistenceClient) GetHistoryTasks(
+diff --git a/common/persistence/sql/common.go b/common/persistence/sql/common.go
+index ffeb9b8..9a63737 100644
+--- a/common/persistence/sql/common.go
++++ b/common/persistence/sql/common.go
+@@ -51,9 +51,17 @@ func (m *SqlStore) Close() {
+ }
+ 
+ func (m *SqlStore) txExecute(ctx context.Context, operation string, f func(tx sqlplugin.Tx) error) error {
++	// Restrict the classification to AddHistoryTasks on MySQL. Other
++	// persistence operations can have side effects outside this transaction.
++	markNotCommitted := func(err error) error {
++		if operation == "AddHistoryTasks" && m.DB.PluginName() == sqlplugin.PluginNameMySQL {
++			return persistence.MarkTaskWriteNotCommitted(err)
++		}
++		return err
++	}
+ 	tx, err := m.DB.BeginTx(ctx)
+ 	if err != nil {
+-		return convertSQLError(operation, "failed to start transaction", err)
++		return markNotCommitted(convertSQLError(operation, "failed to start transaction", err))
+ 	}
+ 	err = f(tx)
+ 	if err != nil {
+@@ -70,10 +78,13 @@ func (m *SqlStore) txExecute(ctx context.Context, operation string, f func(tx sq
+ 			*persistence.ShardOwnershipLostError,
+ 			*serviceerror.Unavailable,
+ 			*serviceerror.NotFound:
+-			return err
+ 		default:
+-			return convertSQLError(operation, "", err)
++			err = convertSQLError(operation, "", err)
++		}
++		if rollBackErr == nil {
++			return markNotCommitted(err)
+ 		}
++		return err
+ 	}
+ 	if err := tx.Commit(); err != nil {
+ 		return convertSQLError(operation, "failed to commit transaction", err)
+diff --git a/service/history/shard/context_impl.go b/service/history/shard/context_impl.go
+index 6267a8f..d35bdf2 100644
+--- a/service/history/shard/context_impl.go
++++ b/service/history/shard/context_impl.go
+@@ -506,7 +506,7 @@ func (s *ContextImpl) AddTasks(
+ 	if persistence.OperationPossiblySucceeded(err) {
+ 		engine.NotifyNewTasks(request.Tasks)
+ 	}
+-	return err
++	return persistence.UnwrapTaskWriteNotCommitted(err)
+ }
+ 
+ func (s *ContextImpl) AddSpeculativeWorkflowTaskTimeoutTask(
+@@ -1646,7 +1646,8 @@ func (s *ContextImpl) handleWriteErrorLocked(
+ 		// append history can be blindly retried
+ 		return err
+ 
+-	case *persistence.CurrentWorkflowConditionFailedError,
++	case *persistence.TaskWriteNotCommittedError,
++		*persistence.CurrentWorkflowConditionFailedError,
+ 		*persistence.WorkflowConditionFailedError,
+ 		*persistence.WorkflowRunAlreadyExistsError,
+ 		*persistence.ConditionFailedError,

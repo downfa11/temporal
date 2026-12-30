@@ -1,0 +1,86 @@
+name: MySQL confirmed rollback reproduction
+on:
+  push:
+    branches: ['repro/mysql-confirmed-rollback']
+    paths:
+      - '.github/workflows/mysql-confirmed-rollback.yml'
+      - 'repro/mysql-confirmed-rollback/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    name: MySQL confirmed rollback (${{ matrix.variant }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, prototype]
+    services:
+      mysql:
+        image: mysql:8.4.13@sha256:40cbe63f35f4ebcf8261d4bf3eceabce8a7d0043fef38b36315206a0c91a60ea
+        env:
+          MYSQL_ROOT_PASSWORD: repro-root-only
+          MYSQL_ROOT_HOST: '%'
+        ports:
+          - 13306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -prepro-root-only"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Prepare pinned upstream main and identical tests
+        shell: bash
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euxo pipefail
+          git init upstream
+          git -C upstream remote add origin https://github.com/temporalio/temporal.git
+          git -C upstream fetch --depth=1 origin 3d5633b060526deb3c357ed5158a7518b1004c45
+          git -C upstream checkout --detach FETCH_HEAD
+          test "$(git -C upstream rev-parse HEAD)" = 3d5633b060526deb3c357ed5158a7518b1004c45
+          cp repro/mysql-confirmed-rollback/mysql_confirmed_rollback_repro_test.go upstream/service/history/shard/
+          cp repro/mysql-confirmed-rollback/task_rollback_phase_repro_test.go upstream/common/persistence/sql/
+          if [ "$VARIANT" = prototype ]; then
+            git -C upstream apply --check "$PWD/repro/mysql-confirmed-rollback/prototype.patch"
+            git -C upstream apply "$PWD/repro/mysql-confirmed-rollback/prototype.patch"
+          fi
+          git -C upstream diff --stat
+          docker exec "${{ job.services.mysql.id }}" mysql -uroot -prepro-root-only -e 'SELECT VERSION();'
+      - name: Compare transaction classification and actual task writes
+        working-directory: upstream
+        shell: bash
+        env:
+          VARIANT: ${{ matrix.variant }}
+          MYSQL_REPRO_ENABLED: '1'
+          MYSQL_REPRO_PASSWORD: repro-root-only
+        run: |
+          set -euxo pipefail
+          export MYSQL_REPRO_EXPECT_OPT=0
+          if [ "$VARIANT" = prototype ]; then export MYSQL_REPRO_EXPECT_OPT=1; fi
+          go test -p 4 -tags disable_grpc_modules,test_dep -count=1 -timeout 10m -v ./common/persistence/sql -run '^TestTaskRollbackPhaseClassification$' | tee ../phase.log
+          go test -p 4 -tags disable_grpc_modules,test_dep -count=1 -timeout 10m -v ./service/history/shard -run '^TestMySQLConfirmedRollbackReacquisition$' | tee ../mysql.log
+      - name: Existing shard regressions
+        if: success()
+        working-directory: upstream
+        shell: bash
+        run: |
+          set -euxo pipefail
+          go test -p 4 -tags disable_grpc_modules,test_dep -count=1 -timeout 10m -v ./service/history/shard -run '^TestShardContextSuite$/^Test(AddTasks_Success|AcquireShardOwnershipLostErrorIsNotRetried|AcquireShardNonOwnershipLostErrorIsRetried|AcquireShardEventuallySucceeds|AcquireShardNoError)$' | tee ../shard.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mysql-confirmed-rollback-${{ matrix.variant }}
+          path: |
+            phase.log
+            mysql.log
+            shard.log
+          if-no-files-found: ignore
