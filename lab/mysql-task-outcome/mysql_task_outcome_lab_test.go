@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/go-sql-driver/mysql"
-	"github.com/jmoiron/sqlx"
 	"github.com/stretchr/testify/require"
 	"go.temporal.io/api/serviceerror"
 	"go.temporal.io/server/common/backoff"
@@ -58,6 +57,13 @@ func (t *outcomeLabTx) ReadLockShards(ctx context.Context, f sqlplugin.ShardsFil
 	r, err := t.Tx.ReadLockShards(ctx, f)
 	t.db.lockErr = err
 	return r, err
+}
+func (t *outcomeLabTx) InsertIntoTransferTasks(ctx context.Context, rows []sqlplugin.TransferTasksRow) (sql.Result, error) {
+	result, err := t.Tx.InsertIntoTransferTasks(ctx, rows)
+	if err != nil {
+		fmt.Printf("LAB INSERT ERROR: %v\n", err)
+	}
+	return result, err
 }
 func (t *outcomeLabTx) Commit() error {
 	t.db.commits.Add(1)
@@ -113,13 +119,12 @@ func TestMySQLTaskOutcomeLab(t *testing.T) {
 				require.NoError(t, err)
 				_, err = admin.ExecContext(ctx, "INSERT INTO "+schema+".shards VALUES(1,1,'','proto3')")
 				require.NoError(t, err)
-				dbcfg := *mc
-				dbcfg.DBName = schema
-				dbcfg.Params = map[string]string{"innodb_lock_wait_timeout": "1"}
-				dbcfg.ParseTime = true
+				// Use Temporal's real session builder, including its CamelCase-to-snake_case
+				// mapping for the plugin's named INSERTs.
 				live, err := sqlstore.NewSQLDB(sqlplugin.DbKindMain, &config.SQL{
 					PluginName: sqlplugin.PluginNameMySQL, DatabaseName: schema,
-					Connect: func(*config.SQL) (*sqlx.DB, error) { return sqlx.Connect("mysql", dbcfg.FormatDSN()) },
+					User: mc.User, Password: mc.Passwd, ConnectAddr: mc.Addr, ConnectProtocol: mc.Net,
+					ConnectAttributes: map[string]string{"innodb_lock_wait_timeout": "1", "timeout": "5s", "readTimeout": "10s", "writeTimeout": "10s"},
 				}, resolver.NewNoopResolver(), log.NewNoopLogger(), metrics.NoopMetricsHandler)
 				require.NoError(t, err)
 				defer live.Close()
@@ -186,6 +191,7 @@ func TestMySQLTaskOutcomeLab(t *testing.T) {
 				faultElapsed := time.Since(start)
 				require.ErrorAs(t, err, new(*serviceerror.ResourceExhausted))
 				calls, rollbacks := adapter.commits.Load(), adapter.rollbacks.Load()
+				t.Logf("FAULT scenario=%s commits=%d rollbacks=%d lock_error=%v rollback_error=%v terminal=%v", scenario, calls, rollbacks, adapter.lockErr, adapter.rollbackErr, err)
 				if blocker != nil {
 					require.NoError(t, blocker.Rollback())
 					var myErr *mysql.MySQLError
