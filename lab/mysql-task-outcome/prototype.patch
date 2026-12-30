@@ -1,0 +1,162 @@
+diff --git a/common/persistence/error_type.go b/common/persistence/error_type.go
+index b158e53..8184202 100644
+--- a/common/persistence/error_type.go
++++ b/common/persistence/error_type.go
+@@ -18,12 +18,35 @@ func (e *possiblyCommittedError) Error() string {
+ 	return fmt.Sprintf("%v (an earlier attempt may have committed: %v)", e.lastErr, e.inDoubtErr)
+ }
+ 
++// TaskWriteNotCommittedError records that the task-bearing transaction never
++// attempted COMMIT and either never began or was successfully rolled back.
++// It preserves the underlying Unavailable error for retry and caller policy.
++// This is about task-bearing writes, not side effects in other transactions.
++type TaskWriteNotCommittedError struct {
++	err error
++}
++
++func (e *TaskWriteNotCommittedError) Error() string { return e.err.Error() }
++func (e *TaskWriteNotCommittedError) Unwrap() error { return e.err }
++
++// MarkTaskWriteNotCommitted only adds metadata to an otherwise retryable
++// Unavailable error; preserve all existing definite errors and context errors.
++func MarkTaskWriteNotCommitted(err error) error {
++	if _, ok := err.(*serviceerror.Unavailable); ok {
++		return &TaskWriteNotCommittedError{err: err}
++	}
++	return err
++}
++
+ // LastAttemptError returns the error of the last attempt of a write that returned err. Callers use type switches on
+ // that error to decide how to handle the failure. Call OperationPossiblySucceeded with err first, because the error of
+ // the last attempt does not tell whether an earlier attempt may have committed.
+ func LastAttemptError(err error) error {
+ 	if e, ok := err.(*possiblyCommittedError); ok {
+-		return e.lastErr
++		return LastAttemptError(e.lastErr)
++	}
++	if e, ok := err.(*TaskWriteNotCommittedError); ok {
++		return e.err
+ 	}
+ 	return err
+ }
+@@ -31,7 +54,8 @@ func LastAttemptError(err error) error {
+ // OperationPossiblySucceeded returns whether a write that returned err may have committed.
+ func OperationPossiblySucceeded(err error) bool {
+ 	switch err.(type) {
+-	case *CurrentWorkflowConditionFailedError,
++	case *TaskWriteNotCommittedError,
++		*CurrentWorkflowConditionFailedError,
+ 		*WorkflowConditionFailedError,
+ 		*WorkflowRunAlreadyExistsError,
+ 		*ConditionFailedError,
+diff --git a/common/persistence/persistence_metric_clients.go b/common/persistence/persistence_metric_clients.go
+index 6bcbefd..1897aea 100644
+--- a/common/persistence/persistence_metric_clients.go
++++ b/common/persistence/persistence_metric_clients.go
+@@ -1433,6 +1433,10 @@ func (p *metricEmitter) recordDataLossMetrics(operation string, caller string, e
+ }
+ 
+ func updateErrorMetric(handler metrics.Handler, logger log.Logger, operation string, err error) {
++	// Outcome metadata must not change the existing error metric taxonomy.
++	if _, ok := err.(*TaskWriteNotCommittedError); ok {
++		err = LastAttemptError(err)
++	}
+ 	if err != nil {
+ 		metrics.PersistenceErrorWithType.With(handler).Record(1, metrics.ServiceErrorTypeTag(err))
+ 		if common.IsContextCanceledErr(err) {
+diff --git a/common/persistence/persistence_retryable_clients.go b/common/persistence/persistence_retryable_clients.go
+index 4f7c362..3109c06 100644
+--- a/common/persistence/persistence_retryable_clients.go
++++ b/common/persistence/persistence_retryable_clients.go
+@@ -213,13 +213,22 @@ func (p *executionRetryablePersistenceClient) retryTaskWrite(
+ 	op backoff.OperationCtx,
+ ) error {
+ 	var inDoubtErr error
++	isRetryable := p.isRetryable
++	if isRetryable != nil {
++		isRetryable = func(err error) bool {
++			if _, ok := err.(*TaskWriteNotCommittedError); ok {
++				err = LastAttemptError(err)
++			}
++			return p.isRetryable(err)
++		}
++	}
+ 	err := backoff.ThrottleRetryContext(ctx, func(ctx context.Context) error {
+ 		err := op(ctx)
+ 		if err != nil && OperationPossiblySucceeded(err) {
+ 			inDoubtErr = err
+ 		}
+ 		return err
+-	}, p.policy, p.isRetryable)
++	}, p.policy, isRetryable)
+ 
+ 	if inDoubtErr == nil || OperationPossiblySucceeded(err) {
+ 		return err
+diff --git a/common/persistence/sql/common.go b/common/persistence/sql/common.go
+index ffeb9b8..2f3336b 100644
+--- a/common/persistence/sql/common.go
++++ b/common/persistence/sql/common.go
+@@ -51,9 +51,19 @@ func (m *SqlStore) Close() {
+ }
+ 
+ func (m *SqlStore) txExecute(ctx context.Context, operation string, f func(tx sqlplugin.Tx) error) error {
++	return m.txExecuteWithOutcome(ctx, operation, false, f)
++}
++
++// Only task-bearing MySQL transactions opt in. All other SQL operations retain
++// their previous error semantics.
++func (m *SqlStore) txExecuteWithOutcome(ctx context.Context, operation string, trackTaskOutcome bool, f func(tx sqlplugin.Tx) error) error {
+ 	tx, err := m.DB.BeginTx(ctx)
+ 	if err != nil {
+-		return convertSQLError(operation, "failed to start transaction", err)
++		err = convertSQLError(operation, "failed to start transaction", err)
++		if trackTaskOutcome {
++			return persistence.MarkTaskWriteNotCommitted(err)
++		}
++		return err
+ 	}
+ 	err = f(tx)
+ 	if err != nil {
+@@ -70,10 +80,13 @@ func (m *SqlStore) txExecute(ctx context.Context, operation string, f func(tx sq
+ 			*persistence.ShardOwnershipLostError,
+ 			*serviceerror.Unavailable,
+ 			*serviceerror.NotFound:
+-			return err
+ 		default:
+-			return convertSQLError(operation, "", err)
++			err = convertSQLError(operation, "", err)
++		}
++		if trackTaskOutcome && rollBackErr == nil {
++			return persistence.MarkTaskWriteNotCommitted(err)
+ 		}
++		return err
+ 	}
+ 	if err := tx.Commit(); err != nil {
+ 		return convertSQLError(operation, "failed to commit transaction", err)
+diff --git a/common/persistence/sql/execution.go b/common/persistence/sql/execution.go
+index 6b981cf..db4b2f2 100644
+--- a/common/persistence/sql/execution.go
++++ b/common/persistence/sql/execution.go
+@@ -45,7 +45,7 @@ func (m *sqlExecutionStore) txExecuteShardLocked(
+ 	fn func(tx sqlplugin.Tx) error,
+ ) error {
+ 
+-	return m.txExecute(ctx, operation, func(tx sqlplugin.Tx) error {
++	return m.txExecuteWithOutcome(ctx, operation, m.DB.PluginName() == sqlplugin.PluginNameMySQL, func(tx sqlplugin.Tx) error {
+ 		if err := readLockShard(ctx, tx, shardID, rangeID); err != nil {
+ 			return err
+ 		}
+diff --git a/service/history/shard/context_impl.go b/service/history/shard/context_impl.go
+index d8fb420..46d6ca3 100644
+--- a/service/history/shard/context_impl.go
++++ b/service/history/shard/context_impl.go
+@@ -1646,7 +1646,8 @@ func (s *ContextImpl) handleWriteErrorLocked(
+ 		// append history can be blindly retried
+ 		return err
+ 
+-	case *persistence.CurrentWorkflowConditionFailedError,
++	case *persistence.TaskWriteNotCommittedError,
++		*persistence.CurrentWorkflowConditionFailedError,
+ 		*persistence.WorkflowConditionFailedError,
+ 		*persistence.WorkflowRunAlreadyExistsError,
+ 		*persistence.ConditionFailedError,
