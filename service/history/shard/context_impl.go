@@ -1156,7 +1156,7 @@ func (s *ContextImpl) DeleteWorkflowExecution(
 						engine.NotifyNewTasks(newTasks)
 					}
 					if err != nil {
-						return err
+						return persistence.UnwrapTaskWriteNotCommitted(err)
 					}
 				}
 			}

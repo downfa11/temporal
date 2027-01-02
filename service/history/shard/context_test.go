@@ -256,6 +256,50 @@ func (s *contextSuite) TestDeleteWorkflowExecution_Success() {
 	s.Equal(tasks.DeleteWorkflowExecutionStageCurrent|tasks.DeleteWorkflowExecutionStageMutableState|tasks.DeleteWorkflowExecutionStageHistory|tasks.DeleteWorkflowExecutionStageVisibility|tasks.DeleteWorkflowExecutionStageReplication, stage)
 }
 
+func (s *contextSuite) TestDeleteWorkflowExecution_ConfirmedRollback() {
+	ctx := s.T().Context()
+	workflowKey := definition.WorkflowKey{
+		NamespaceID: tests.NamespaceID.String(),
+		WorkflowID:  tests.WorkflowID,
+		RunID:       tests.RunID,
+	}
+	stage := tasks.DeleteWorkflowExecutionStageNone
+	before := s.mockShard.GetRangeID()
+	unavailable := serviceerror.NewUnavailable("statement timeout")
+	s.mockExecutionManager.EXPECT().AddHistoryTasks(gomock.Any(), gomock.Any()).
+		Return(persistence.MarkTaskWriteNotCommitted(unavailable))
+
+	deleteWorkflow := func() error {
+		return s.mockShard.DeleteWorkflowExecution(
+			ctx,
+			workflowKey,
+			chasm.WorkflowArchetypeID,
+			tests.Version,
+			[]byte("branchToken"),
+			0,
+			time.Time{},
+			time.Time{},
+			time.Time{},
+			&stage,
+			false,
+		)
+	}
+
+	s.Same(unavailable, deleteWorkflow())
+	s.NoError(s.mockShard.errorByState())
+	s.Equal(before, s.mockShard.GetRangeID())
+	s.Equal(tasks.DeleteWorkflowExecutionStageNone, stage)
+
+	s.mockExecutionManager.EXPECT().AddHistoryTasks(gomock.Any(), gomock.Any()).Return(nil)
+	s.mockHistoryEngine.EXPECT().NotifyNewTasks(gomock.Any())
+	s.mockExecutionManager.EXPECT().DeleteCurrentWorkflowExecution(gomock.Any(), gomock.Any()).Return(nil)
+	s.mockExecutionManager.EXPECT().DeleteWorkflowExecution(gomock.Any(), gomock.Any()).Return(nil)
+	s.mockExecutionManager.EXPECT().DeleteHistoryBranch(gomock.Any(), gomock.Any()).Return(nil)
+
+	s.NoError(deleteWorkflow())
+	s.Equal(tasks.DeleteWorkflowExecutionStageCurrent|tasks.DeleteWorkflowExecutionStageMutableState|tasks.DeleteWorkflowExecutionStageHistory|tasks.DeleteWorkflowExecutionStageVisibility|tasks.DeleteWorkflowExecutionStageReplication, stage)
+}
+
 func (s *contextSuite) TestDeleteWorkflowExecution_VisibilityTaskCarriesTimes() {
 	workflowKey := definition.WorkflowKey{
 		NamespaceID: tests.NamespaceID.String(),
